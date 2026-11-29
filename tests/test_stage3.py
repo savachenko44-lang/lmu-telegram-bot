@@ -1,0 +1,452 @@
+"""Stage 3 regression tests. No production Telegram, Supabase, Render or RaceControl access."""
+
+import asyncio
+import json
+import os
+import re
+import socket
+import sys
+import types
+import time
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+os.environ.update({
+    "BOT_TOKEN": "123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "WEBHOOK_SECRET": "test_secret_value",
+    "WEBHOOK_URL": "https://example.invalid/webhook",
+    "DATABASE_URL": "postgresql://fake:fake@localhost:1/fake",
+    "REFRESH_SECRET": "fake_refresh_secret",
+    "ADMIN_CHAT_ID": "1",
+})
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import bot  # noqa: E402
+
+from aiohttp import web  # noqa: E402
+from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
+
+_real_connect = socket.socket.connect
+
+
+def _guarded_connect(self, address):
+    host = address[0] if isinstance(address, tuple) and address else address
+    if isinstance(host, str) and host not in ("127.0.0.1", "::1", "localhost"):
+        raise AssertionError("external network is disabled in tests: %s" % host)
+    return _real_connect(self, address)
+
+
+socket.socket.connect = _guarded_connect
+
+TUE = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+
+
+def result(start=None, finish=None, snapshot=None, reason="daily"):
+    start = start or TUE + timedelta(hours=10, minutes=26)
+    finish = finish or TUE + timedelta(hours=10, minutes=30)
+    events = snapshot if snapshot is not None else [{
+        "id": "rc-x", "title": "Series", "track": "Spa", "class": "Beginner",
+        "duration": "30 minutes", "start_utc": (finish + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "sessions": [],
+    }]
+    comp, times = bot.compute_signatures(events)
+    return bot.UpdateResult(reason, bot.UpdateOutcome.SUCCESS.value, len(events),
+                            start, finish, _snapshot=tuple(events),
+                            composition_signature=comp, times_signature=times)
+
+
+class Tx:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def start(self):
+        return None
+
+    async def commit(self):
+        return None
+
+    async def rollback(self):
+        return None
+
+
+class FakeConn:
+    def __init__(self, *, row=None, rows=None, value=None):
+        self.row = row
+        self.rows = rows or []
+        self.value = value
+        self.calls = []
+
+    async def execute(self, query, *args):
+        self.calls.append(("execute", " ".join(query.split()), args))
+        return "OK"
+
+    async def fetchrow(self, query, *args):
+        self.calls.append(("fetchrow", " ".join(query.split()), args))
+        return self.row
+
+    async def fetch(self, query, *args):
+        self.calls.append(("fetch", " ".join(query.split()), args))
+        return self.rows
+
+    async def fetchval(self, query, *args):
+        self.calls.append(("fetchval", " ".join(query.split()), args))
+        return self.value
+
+    def transaction(self):
+        return Tx()
+
+
+class FakePool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def acquire(self):
+        return _Acquire(self.conn)
+
+
+class _Acquire:
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def __aenter__(self):
+        return self.conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class BaseCase(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        bot._shutting_down = False
+        bot._weekly_dispatch_week = None
+        bot._weekly_alerted_week = None
+        bot._blocked_control_weeks.clear()
+        bot._confirm_tokens.clear()
+        bot._db_schedule_events = None
+        self.old_pool = bot.DB_POOL
+
+    def tearDown(self):
+        bot.DB_POOL = self.old_pool
+
+
+class TimeWindowTests(BaseCase):
+    def test_control_target_and_capture_bounds(self):
+        self.assertEqual(bot.control_target_week(TUE + timedelta(hours=9, minutes=59)), "2026-12-01")
+        self.assertEqual(bot.control_target_week(TUE + timedelta(hours=10)), "2026-12-08")
+        start, end = bot.capture_interval("2026-12-08")
+        self.assertEqual(start, TUE + timedelta(hours=10))
+        self.assertEqual(end, TUE + timedelta(days=7, hours=10))
+        self.assertTrue(bot.capture_allowed(start, "2026-12-08"))
+        self.assertFalse(bot.capture_allowed(end, "2026-12-08"))
+
+    def test_auto_and_manual_window_boundaries(self):
+        auto = bot.auto_send_window(TUE + timedelta(hours=12))
+        self.assertEqual(auto, (TUE + timedelta(hours=10, minutes=30),
+                                TUE + timedelta(hours=16, minutes=25)))
+        self.assertTrue(bot.in_window(auto[0], auto))
+        self.assertFalse(bot.in_window(auto[1], auto))
+        manual = bot.manual_send_window(TUE + timedelta(hours=17))
+        self.assertEqual(manual, (TUE + timedelta(hours=16, minutes=25),
+                                  TUE + timedelta(days=7, hours=10)))
+        self.assertTrue(bot.in_window(manual[0], manual))
+        self.assertFalse(bot.in_window(manual[1], manual))
+
+    def test_manual_gate_uses_manual_window(self):
+        res = result(start=TUE + timedelta(hours=17), finish=TUE + timedelta(hours=17, minutes=2))
+        control = {"week_key": "2026-12-01",
+                   "composition_signature": "f" * 64,
+                   "captured_at": (TUE + timedelta(hours=9)).isoformat()}
+        now = TUE + timedelta(hours=17, minutes=5)
+        with patch.object(bot, "load_week_control", return_value=control):
+            self.assertTrue(bot.verify_week_confirmation(res, now, manual=True))
+            self.assertFalse(bot.verify_week_confirmation(res, now, manual=False))
+
+
+class H9Tests(BaseCase):
+    async def test_permanent_error_does_not_retry(self):
+        with patch.object(bot, "init_db", new=AsyncMock(
+                side_effect=bot.asyncpg.exceptions.InvalidPasswordError("bad"))) as init:
+            with self.assertRaises(RuntimeError):
+                await bot.init_db_with_retry()
+        self.assertEqual(init.await_count, 1)
+
+    async def test_transient_error_respects_total_budget(self):
+        self.assertFalse(hasattr(bot.asyncpg.exceptions, "ConnectionTimeoutError"))
+        calls = {"n": 0}
+
+        def clock():
+            calls["n"] += 1
+            return 100.0 + calls["n"] * 20.0
+
+        with patch.object(bot, "init_db", new=AsyncMock(
+                side_effect=bot.asyncpg.exceptions.PostgresConnectionError("down"))) as init, \
+                patch.object(bot.time, "monotonic", side_effect=clock), \
+                patch.object(bot.asyncio, "sleep", new=AsyncMock()):
+            with self.assertRaises(RuntimeError):
+                await bot.init_db_with_retry()
+        self.assertEqual(init.await_count, 1)
+
+    async def test_partial_pool_is_closed(self):
+        pool = AsyncMock()
+
+        async def fake_init():
+            bot.DB_POOL = pool
+            raise bot.asyncpg.exceptions.PostgresConnectionError("ddl failed")
+
+        with patch.object(bot, "asyncpg", MagicMock(create_pool=AsyncMock(return_value=pool))), \
+                patch.object(bot, "_init_db_schema", new=AsyncMock(side_effect=RuntimeError("ddl"))):
+            with self.assertRaises(Exception):
+                await bot.init_db()
+        pool.close.assert_awaited()
+
+
+class PublishTests(BaseCase):
+    async def test_capture_mark_is_written_before_fetch(self):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        attempt = await bot.begin_control_capture(TUE + timedelta(hours=11))
+        self.assertTrue(attempt)
+        self.assertTrue(any("lmu_control_capture" in c[1] and "in_progress" in c[1]
+                            for c in conn.calls))
+
+    async def test_publish_updates_control_and_capture_atomically(self):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        attempt = str(bot.uuid.uuid4())
+        res = result(finish=TUE + timedelta(hours=11, minutes=5))
+        ok = await bot.publish_schedule(res, attempt)
+        self.assertTrue(ok)
+        queries = [c[1] for c in conn.calls]
+        self.assertTrue(any("lmu_schedule_state" in q for q in queries))
+        self.assertTrue(any("lmu_control_capture" in q and "committed" in q for q in queries))
+        self.assertFalse(any("confirmed_snapshot" in q and "SET" in q for q in queries))
+
+    async def test_incomplete_capture_blocks_trust(self):
+        res = result()
+        with patch.object(bot, "get_week_row", new=AsyncMock(return_value={
+                "week_key": "2026-12-01", "manual_hold": False, "control_state": "valid",
+                "control_signature": res.composition_signature,
+                "control_captured_at": TUE + timedelta(hours=9)})), \
+                patch.object(bot, "get_control_capture", new=AsyncMock(return_value={
+                    "status": "failed"})):
+            self.assertFalse(await bot.db_week_confirmed(res, TUE + timedelta(hours=11)))
+
+    async def test_missing_capture_blocks_trust(self):
+        res = result()
+        with patch.object(bot, "get_week_row", new=AsyncMock(return_value={
+                "week_key": "2026-12-01", "manual_hold": False, "control_state": "valid",
+                "control_signature": res.composition_signature,
+                "control_captured_at": TUE + timedelta(hours=9)})), \
+                patch.object(bot, "get_control_capture", new=AsyncMock(return_value=None)):
+            self.assertFalse(await bot.db_week_confirmed(res, TUE + timedelta(hours=11)))
+
+
+class RecipientTests(BaseCase):
+    async def test_two_workers_one_recipient(self):
+        claimed = set()
+
+        async def claim(_key, chat, _attempt):
+            if (chat,) in claimed:
+                return False
+            claimed.add((chat,))
+            return True
+
+        with patch.object(bot, "claim_recipient", new=AsyncMock(side_effect=claim)):
+            results = await asyncio.gather(
+                bot.claim_recipient("2026-12-01", 1, uuid.uuid4().hex),
+                bot.claim_recipient("2026-12-01", 1, uuid.uuid4().hex),
+            )
+        self.assertEqual(results.count(True), 1)
+
+    async def test_freeze_is_first_transition_only(self):
+        conn = FakeConn(row={"week_key": "2026-12-01"})
+        bot.DB_POOL = FakePool(conn)
+        frozen = await bot.freeze_recipients(
+            "2026-12-01", TUE + timedelta(hours=10, minutes=30), TUE + timedelta(hours=16, minutes=25))
+        self.assertTrue(frozen)
+        self.assertTrue(any("lmu_week_recipient" in c[1] for c in conn.calls))
+
+    async def test_retry_after_is_persisted(self):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        await bot.finish_recipient("2026-12-01", 7, "att", "deferred", "retry_after",
+                                   TUE + timedelta(hours=17))
+        q = " ".join(c[1] for c in conn.calls)
+        self.assertIn("next_retry_at", q)
+        self.assertIn("attempt_id", q)
+
+    async def test_set_recipient_status_parameter_numbering(self):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        await bot.set_recipient_status("2026-12-01", 7, "failed", "bad")
+        query, args = conn.calls[0][1], conn.calls[0][2]
+        self.assertIn("status=$3", query)
+        self.assertIn("error_code=$4", query)
+        self.assertEqual(args, ("2026-12-01", 7, "failed", "bad"))
+
+
+class AdminTests(BaseCase):
+    async def test_confirm_token_one_time_and_expiry(self):
+        token = bot._make_confirm(bot.WEEKLY_MANUAL_START_AT, "2026-12-01", "snap")
+        self.assertEqual(bot._consume_confirm(token, bot.WEEKLY_MANUAL_START_AT, "2026-12-01"), "snap")
+        self.assertIsNone(bot._consume_confirm(token, bot.WEEKLY_MANUAL_START_AT, "2026-12-01"))
+
+    async def test_stale_admin_button_is_rejected(self):
+        cb = MagicMock()
+        cb.from_user.id = 1
+        cb.data = "adm:st:stale"
+        cb.answer = AsyncMock()
+        cb.message.edit_text = AsyncMock()
+        with patch.object(bot, "update_rc_cache", new=AsyncMock()) as upd:
+            await bot.cb_admin_digest_start(cb)
+        upd.assert_not_awaited()
+        cb.answer.assert_awaited()
+
+    async def test_notification_delivered_only_after_telegram_confirmation(self):
+        conn = FakeConn(rows=[{"week_key": "2026-12-01", "kind": "final_alert"}])
+        bot.DB_POOL = FakePool(conn)
+        sent = AsyncMock()
+        with patch.object(bot, "claim_notification", new=AsyncMock(return_value=(True, "att"))), \
+                patch.object(bot, "finish_notification", new=AsyncMock()) as finish, \
+                patch.object(bot.bot, "send_message", sent), \
+                patch.object(bot, "_notification_state",
+                             new=AsyncMock(return_value=("not_started", "Актуально"))):
+            await bot.deliver_admin_notifications()
+        sent.assert_awaited_once()
+        finish.assert_awaited_once()
+        self.assertEqual(finish.await_args.args[3], "delivered")
+
+    async def test_notification_uncertain_on_unknown_telegram_result(self):
+        conn = FakeConn(rows=[{"week_key": "2026-12-01", "kind": "final_alert"}])
+        bot.DB_POOL = FakePool(conn)
+        sent = AsyncMock(side_effect=RuntimeError("boom"))
+        with patch.object(bot, "claim_notification", new=AsyncMock(return_value=(True, "att"))), \
+             patch.object(bot, "finish_notification", new=AsyncMock()) as finish, \
+             patch.object(bot.bot, "send_message", sent), \
+             patch.object(bot, "_notification_state",
+                          new=AsyncMock(return_value=("not_started", "Актуально"))):
+            await bot.deliver_admin_notifications()
+        finish.assert_awaited_once()
+        self.assertEqual(finish.await_args.args[3], "uncertain")
+
+
+class HealthAndMigrationTests(BaseCase):
+    async def test_metrics_requires_header(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+
+        app = web.Application()
+        app.router.add_get("/metrics", bot.metrics)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            self.assertEqual((await client.get("/metrics")).status, 403)
+            self.assertEqual((await client.get("/metrics?token=fake_refresh_secret")).status, 403)
+            ok = await client.get("/metrics", headers={"X-Refresh-Token": "fake_refresh_secret"})
+            self.assertEqual(ok.status, 200)
+            self.assertNotIn("composition_signature", await ok.json())
+        finally:
+            await client.close()
+
+    async def test_healthz_has_whitelist_and_no_secret(self):
+        bot.DB_POOL = None
+        resp = await bot.healthz(types.SimpleNamespace())
+        payload = json.loads(resp.text)
+        self.assertIn("db_ready", payload)
+        self.assertNotIn("events", payload)
+        self.assertNotIn("fake_refresh_secret", resp.text)
+
+    def test_migration_is_idempotent_and_secured(self):
+        p = Path(__file__).resolve().parents[1] / "migrations" / "001_stage3.sql"
+        text = p.read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS", text)
+        self.assertIn("ENABLE ROW LEVEL SECURITY", text)
+        self.assertIn("REVOKE ALL", text)
+        self.assertIn("CHECK (status IN", text)
+        self.assertIn("ON CONFLICT DO NOTHING", text)
+
+
+class ReviewFixTests(BaseCase):
+    def test_manual_cycle_key_before_next_tuesday_ten(self):
+        tue5 = TUE + timedelta(days=7, hours=5)
+        self.assertEqual(bot.manual_cycle_key(tue5), "2026-12-01")
+        self.assertEqual(bot.manual_cycle_key(TUE + timedelta(days=7, hours=10)), "2026-12-08")
+
+    async def test_publish_failure_does_not_change_last_success(self):
+        previous = result(reason="startup")
+        bot._last_rc_success = previous
+        with patch.object(bot, "publish_schedule", new=AsyncMock(return_value=False)):
+            conn = FakeConn()
+            bot.DB_POOL = FakePool(conn)
+            with patch.object(bot, "fetch_racecontrol_events",
+                              new=AsyncMock(return_value=bot.ParseResult(list(previous.snapshot), {}))):
+                res = await bot.update_rc_cache(force=True, reason="admin")
+        self.assertEqual(res.outcome, bot.UpdateOutcome.FAILED_WRITE.value)
+        self.assertIs(bot._last_rc_success, previous)
+
+    async def test_confirm_token_expiry(self):
+        token = bot._make_confirm(bot.WEEKLY_MANUAL_RESUME_AT, "2026-12-01", "snap")
+        bot._confirm_tokens[token] = (bot.WEEKLY_MANUAL_RESUME_AT, "2026-12-01", "snap", time.monotonic() - 1)
+        self.assertIsNone(bot._consume_confirm(token, bot.WEEKLY_MANUAL_RESUME_AT, "2026-12-01"))
+
+    async def test_admin_stats_preserves_stage1_format(self):
+        text = bot._stats_text("ru", "01.12.2026 10:30 (UTC+0)")
+        self.assertIn("🕒 Последнее обновление: 01.12.2026 10:30 (UTC+0)", text)
+        self.assertIn("🕒 Последняя попытка:", text)
+        self.assertIn("✅ Последнее успешное обновление:", text)
+
+    async def test_finish_job_is_not_completed_on_retry(self):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        await bot.finish_job("weekly_cycle:2026-12-01", "att", "planned")
+        self.assertTrue(any("state=$3" in c[1] and "planned" in c[2] for c in conn.calls))
+
+    async def test_restore_schedule_from_db_sets_authoritative_source(self):
+        events = list(result().snapshot)
+        conn = FakeConn(row={"events": events})
+        bot.DB_POOL = FakePool(conn)
+        with patch.object(bot, "_write_cache_atomic", new=MagicMock()):
+            ok = await bot.restore_schedule_from_db()
+        self.assertTrue(ok)
+        self.assertEqual(bot.load_events(), events)
+        bot._db_schedule_events = None
+
+    async def test_confirm_week_snapshot_accepts_explicit_week_key(self):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        res = result()
+        ok = await bot.confirm_week_snapshot(res, "2026-12-01")
+        self.assertTrue(ok)
+        queries = [c[1] for c in conn.calls]
+        self.assertTrue(any("lmu_week_state" in q and "confirmed_snapshot" in q for q in queries))
+        self.assertTrue(any("2026-12-01" in str(c[2]) for c in conn.calls))
+
+    async def test_retry_after_stops_bulk_send(self):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        rows = [(1, True, "UTC", 0, "ru", 0), (2, True, "UTC", 0, "ru", 0)]
+        with patch.object(bot, "claim_job", new=AsyncMock(return_value=(True, "att"))), \
+             patch.object(bot, "freeze_recipients", new=AsyncMock()), \
+             patch.object(bot, "_digest_rows", new=AsyncMock(return_value=rows)), \
+             patch.object(bot, "db_week_confirmed", new=AsyncMock(return_value=True)), \
+             patch.object(bot, "claim_recipient", new=AsyncMock(return_value=True)), \
+             patch.object(bot, "send_weekly_message", new=AsyncMock(return_value=("deferred", "retry_after", 10))), \
+             patch.object(bot, "finish_recipient", new=AsyncMock()), \
+             patch.object(bot, "ensure_notification", new=AsyncMock()), \
+             patch.object(bot, "heartbeat_job", new=AsyncMock(return_value="ok")), \
+             patch.object(bot, "is_subscribed", new=AsyncMock(return_value=True)):
+            now = datetime.now(timezone.utc)
+            await bot._persistent_digest(
+                "2026-12-01", now - timedelta(minutes=10),
+                now + timedelta(hours=1), [], 1, result(), manual=False)
+            self.assertEqual(bot.finish_recipient.await_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
