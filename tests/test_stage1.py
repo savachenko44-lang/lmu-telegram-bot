@@ -6,7 +6,7 @@ import socket
 import sys
 import types
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -76,6 +76,42 @@ class FakePool:
 
 def row(chat_id, daily=1, off=0, tz="UTC", lang="ru"):
     return (chat_id, 1, 1, 1, daily, tz, off, lang)
+
+
+def make_result(count=0, *, reason="http", events=None, started=None, finished=None):
+    """Stage 2: внутренний интерфейс обновления — структурированный UpdateResult."""
+    now = bot.datetime.now(bot.timezone.utc)
+    return bot.UpdateResult(
+        reason=reason,
+        outcome=bot.UpdateOutcome.SUCCESS.value,
+        count=count,
+        started_at=started or now,
+        finished_at=finished or now,
+        _snapshot=tuple(events or []),
+    )
+
+
+DIGEST_NOW = datetime(2026, 12, 1, 10, 31, tzinfo=timezone.utc)
+
+
+class FixedDigestDatetime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return DIGEST_NOW
+
+
+def digest_event(offset_hours=1):
+    now = DIGEST_NOW + timedelta(hours=offset_hours)
+    start = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "id": "rc-stage2-test",
+        "title": "Test Series",
+        "track": "Test Track",
+        "class": "Beginner",
+        "duration": "30 minutes",
+        "start_utc": start,
+        "sessions": [{"name": "Race", "start_utc": start}],
+    }
 
 
 # ---------------------------------------------------------------- C1
@@ -236,16 +272,21 @@ class SafeSendTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DigestTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # Stage 2: рассылка защищена от повторного запуска в рамках недели.
+        bot._weekly_dispatch_week = None
+
     async def run_digest(self, rows, send_effect, unsub_effect=None):
         sent = AsyncMock(side_effect=send_effect)
         unsub = AsyncMock(side_effect=unsub_effect)
-        with patch.object(bot, "update_rc_cache", new=AsyncMock(return_value=1)), \
-                patch.object(bot, "load_events", return_value=[]), \
+        result = make_result(1, reason="digest", events=[digest_event()])
+        with patch.object(bot, "datetime", FixedDigestDatetime), \
+                patch.object(bot, "verify_week_confirmation", return_value=True), \
                 patch.object(bot, "all_subscribers", new=AsyncMock(return_value=rows)), \
                 patch.object(bot.bot, "send_message", sent), \
                 patch.object(bot, "unsubscribe", unsub), \
                 patch.object(bot.asyncio, "sleep", new=AsyncMock()):
-            await bot.weekly_digest()
+            await bot.weekly_digest(result)
         return sent, unsub
 
     async def test_breaker_after_ten_system_failures(self):
@@ -349,6 +390,9 @@ class TimezoneTests(unittest.TestCase):
 
 
 class TimezoneHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        bot._weekly_dispatch_week = None
+
     async def test_cmd_tz_rejects_out_of_range_offset(self):
         msg = MagicMock()
         msg.text = "/tz +25"
@@ -402,12 +446,13 @@ class TimezoneHandlerTests(unittest.IsolatedAsyncioTestCase):
 
         rows = [row(1, off=1500), row(2, off=0)]
         sent = AsyncMock(side_effect=effect)
-        with patch.object(bot, "update_rc_cache", new=AsyncMock(return_value=1)), \
-                patch.object(bot, "load_events", return_value=[]), \
+        result = make_result(1, reason="digest", events=[digest_event()])
+        with patch.object(bot, "datetime", FixedDigestDatetime), \
+                patch.object(bot, "verify_week_confirmation", return_value=True), \
                 patch.object(bot, "all_subscribers", new=AsyncMock(return_value=rows)), \
                 patch.object(bot.bot, "send_message", sent), \
                 patch.object(bot.asyncio, "sleep", new=AsyncMock()):
-            await bot.weekly_digest()
+            await bot.weekly_digest(result)
         self.assertIn(2, {call.args[0] for call in sent.await_args_list})
 
 
@@ -626,7 +671,7 @@ class RefreshEndpointTests(unittest.IsolatedAsyncioTestCase):
         bot._last_refresh_monotonic = None
         bot._refresh_in_progress = False
         self.enterContext(patch.object(bot, "REFRESH_SECRET", "s3cret"))
-        self.update = AsyncMock(return_value=7)
+        self.update = AsyncMock(return_value=make_result(7, reason="http"))
         self.enterContext(patch.object(bot, "update_rc_cache", self.update))
         app = web.Application()
         app.router.add_post("/refresh", bot.refresh_endpoint)
@@ -695,9 +740,9 @@ class RefreshEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_in_progress_returns_429(self):
         gate = asyncio.Event()
 
-        async def slow(force=False):
+        async def slow(*, force=False, reason=None):
             await gate.wait()
-            return 7
+            return make_result(7, reason="http")
 
         self.update.side_effect = slow
         req = self.fake_request("s3cret")
@@ -718,7 +763,7 @@ class RefreshEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_flag_released_on_cancellation(self):
         gate = asyncio.Event()
 
-        async def slow(force=False):
+        async def slow(*, force=False, reason=None):
             await gate.wait()
 
         self.update.side_effect = slow
@@ -792,7 +837,7 @@ class SubscriptionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         conn = RecordingConn()
         await self.run_with_pool(conn, bot.subscribe, 42)
         sql = sql_of(conn.calls)
-        self.assertIn("INSERT INTO subscribers (chat_id) VALUES ($1) ON CONFLICT (chat_id) DO NOTHING", sql)
+        self.assertIn("INSERT INTO subscribers (chat_id, daily) VALUES ($1, 1) ON CONFLICT (chat_id) DO NOTHING", sql)
         self.assertIn("UPDATE subscribers SET daily=1 WHERE chat_id=$1", sql)
         self.assertLess(sql.index("INSERT INTO subscribers"), sql.index("UPDATE subscribers SET daily=1"))
         self.assertEqual(conn.events, ["tx_open", "tx_enter", "tx_exit:ok"])
@@ -823,10 +868,9 @@ class SubscriptionLifecycleTests(unittest.IsolatedAsyncioTestCase):
         conn = RecordingConn()
         await self.run_with_pool(conn, bot.ensure_subscriber, 42)
         sql = sql_of(conn.calls)
-        self.assertIn("INSERT INTO subscribers (chat_id) VALUES ($1) ON CONFLICT (chat_id) DO NOTHING", sql)
-        # Для нового пользователя сохраняется исходное значение daily по умолчанию (=1).
+        # Новая запись явно создаётся не подписанной, без расчёта на DEFAULT.
+        self.assertIn("INSERT INTO subscribers (chat_id, daily) VALUES ($1, 0) ON CONFLICT (chat_id) DO NOTHING", sql)
         self.assertNotIn("daily=1", sql)
-        self.assertNotIn("daily=0", sql)
         self.assertEqual(conn.events, [])
 
     async def test_settings_do_not_resubscribe_chat_with_daily_zero(self):
@@ -848,13 +892,13 @@ class SubscriptionLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("daily=1", sql)
                 self.assertNotIn("daily=0", sql)
 
-    async def test_settings_for_new_user_keep_default_active_insert(self):
-        # Контракт создания записи для нового чата: исходный default daily=1 сохраняется.
+    async def test_settings_for_new_user_do_not_subscribe(self):
+        # Добровольная подписка: новая запись явно daily=0.
         ensure_conn = RecordingConn()
         await self.run_with_pool(ensure_conn, bot.ensure_subscriber, 42)
         self.assertEqual(
             sql_of(ensure_conn.calls),
-            "INSERT INTO subscribers (chat_id) VALUES ($1) ON CONFLICT (chat_id) DO NOTHING",
+            "INSERT INTO subscribers (chat_id, daily) VALUES ($1, 0) ON CONFLICT (chat_id) DO NOTHING",
         )
         for func, args in [
             (bot.set_lang, (42, "uk")),
@@ -933,7 +977,7 @@ class RefreshParallelHttpTests(unittest.IsolatedAsyncioTestCase):
         bot._last_refresh_monotonic = None
         bot._refresh_in_progress = False
         self.enterContext(patch.object(bot, "REFRESH_SECRET", "s3cret"))
-        self.update = AsyncMock(return_value=7)
+        self.update = AsyncMock(return_value=make_result(7, reason="http"))
         self.enterContext(patch.object(bot, "update_rc_cache", self.update))
         app = web.Application()
         app.router.add_post("/refresh", bot.refresh_endpoint)
@@ -947,10 +991,10 @@ class RefreshParallelHttpTests(unittest.IsolatedAsyncioTestCase):
         started = asyncio.Event()
         gate = asyncio.Event()
 
-        async def slow(force=False):
+        async def slow(*, force=False, reason=None):
             started.set()
             await gate.wait()
-            return 7
+            return make_result(7, reason="http")
 
         self.update.side_effect = slow
         values = iter([0.0, 100.0])
