@@ -11,6 +11,7 @@ import socket
 import sys
 import unittest
 import uuid
+from unittest.mock import patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -100,6 +101,10 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "CREATE TABLE IF NOT EXISTS subscribers ("
                 "chat_id BIGINT PRIMARY KEY, daily INTEGER DEFAULT 0, "
                 "tz TEXT DEFAULT 'UTC', offset_minutes INTEGER DEFAULT 0, lang TEXT DEFAULT 'ru')")
+            await conn.execute(
+                "CREATE TABLE IF NOT EXISTS users ("
+                "chat_id BIGINT PRIMARY KEY, first_seen TIMESTAMPTZ DEFAULT NOW(), "
+                "last_seen TIMESTAMPTZ DEFAULT NOW())")
             await conn.execute(
                 "TRUNCATE lmu_admin_notification, lmu_week_recipient, lmu_job, "
                 "lmu_control_capture, lmu_schedule_state, lmu_week_state, "
@@ -468,6 +473,36 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT state FROM lmu_admin_notification "
                 "WHERE week_key=$1 AND kind='cycle_start_failed'", WEEK_KEY)
         self.assertEqual(row["state"], "pending")
+
+
+    async def test_admin_users_aggregates(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("TRUNCATE users, subscribers RESTART IDENTITY CASCADE")
+            await conn.execute(
+                "INSERT INTO users(chat_id, first_seen, last_seen) VALUES "
+                "(1, NOW() - INTERVAL '2 days', NOW()), (2, NOW() - INTERVAL '40 days', NOW() - INTERVAL '40 days')")
+            await conn.execute(
+                "INSERT INTO subscribers(chat_id, daily, lang) VALUES (1, 1, 'ru'), (2, 0, 'en') "
+                "ON CONFLICT (chat_id) DO UPDATE SET daily=EXCLUDED.daily, lang=EXCLUDED.lang")
+        metrics = await bot._admin_users_metrics()
+        self.assertEqual(metrics["users"], 2)
+        self.assertEqual(metrics["subscribers"], 1)
+        self.assertEqual(metrics["active_30d"], 1)
+        self.assertEqual(metrics["new_7d"], 1)
+
+    async def test_admin_digest_history_excludes_future_weeks(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("TRUNCATE lmu_week_state, lmu_week_recipient CASCADE")
+            await conn.execute("INSERT INTO lmu_week_state(week_key) VALUES ('2026-11-24'), ('2026-12-01'), ('2026-12-08')")
+        with patch.object(bot, "manual_cycle_key", return_value="2026-12-01"), \
+             patch.object(bot, "racing_week_start", return_value=datetime(2026, 12, 1, tzinfo=timezone.utc)):
+            metrics = await bot._admin_digest_metrics()
+        self.assertEqual([h[0] for h in metrics["history"]], ["2026-12-01", "2026-11-24"])
+
+    async def test_admin_system_metrics_with_db(self):
+        metrics = await bot._admin_system_metrics()
+        self.assertTrue(metrics["db_ready"])
+        self.assertGreaterEqual(metrics["jobs"], 0)
 
 
 if __name__ == "__main__":

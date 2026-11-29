@@ -86,6 +86,7 @@ DB_INIT_TOTAL_BUDGET = 31.0
 DB_INIT_ATTEMPT_TIMEOUT = 10.0
 DB_INIT_BACKOFF = (1, 2, 4, 8)
 STAGE3_VERSION = "stage3-1"
+APP_VERSION = "stage4-1"
 OWNER_ID = uuid.uuid4().hex
 WEEKLY_MANUAL_START_AT = "manual_start"
 WEEKLY_MANUAL_RESUME_AT = "manual_resume"
@@ -2032,7 +2033,7 @@ async def cb_menu_unsub(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "menu:settings")
 async def cb_menu_settings(callback: types.CallbackQuery):
     await callback.answer()
-    lang = await get_lang(callback.from_user.id)
+    lang = await _safe_admin_lang(callback.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🕐 " + ("Часовой пояс" if lang == "ru" else "Часовий пояс" if lang == "uk" else "Timezone"), callback_data="settings:tz")],
         [InlineKeyboardButton(text="🌐 " + ("Язык" if lang == "ru" else "Мова" if lang == "uk" else "Language"), callback_data="settings:lang")],
@@ -2043,7 +2044,7 @@ async def cb_menu_settings(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "settings:tz")
 async def cb_settings_tz(callback: types.CallbackQuery):
     await callback.answer()
-    lang = await get_lang(callback.from_user.id)
+    lang = await _safe_admin_lang(callback.from_user.id)
     tz = await get_tz(callback.from_user.id)
     off = await get_offset_minutes(callback.from_user.id)
     label = tz_label(tz, off)
@@ -2057,7 +2058,7 @@ async def cb_settings_tz(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "settings:lang")
 async def cb_settings_lang(callback: types.CallbackQuery):
     await callback.answer()
-    lang = await get_lang(callback.from_user.id)
+    lang = await _safe_admin_lang(callback.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🇷🇺 Русский", callback_data="lang:ru")],
         [InlineKeyboardButton(text="🇺🇦 Українська", callback_data="lang:uk")],
@@ -2078,7 +2079,7 @@ async def cb_menu_admin(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "menu:feedback")
 async def cb_menu_feedback(callback: types.CallbackQuery):
     await callback.answer()
-    lang = await get_lang(callback.from_user.id)
+    lang = await _safe_admin_lang(callback.from_user.id)
     await set_feedback_mode(callback.from_user.id, True)
     await callback.message.answer(
         "💡 " + ("Напишите ваше пожелание следующим сообщением." if lang == "ru"
@@ -2162,7 +2163,7 @@ async def cb_tz(callback: types.CallbackQuery):
         await callback.answer("Неверный пояс", show_alert=True)
         return
     off = parse_offset(tz)
-    lang = await get_lang(callback.from_user.id)
+    lang = await _safe_admin_lang(callback.from_user.id)
     if off is None:
         await set_tz(callback.from_user.id, tz, 0)
         await callback.message.edit_text(tr("tz_set", lang, tz=tz))
@@ -2438,7 +2439,7 @@ async def cb_lang(callback: types.CallbackQuery):
 
 @dp.message(Command("refresh"))
 async def cmd_refresh(msg: types.Message):
-    if ADMIN_CHAT_ID and str(msg.chat.id) != str(ADMIN_CHAT_ID):
+    if not ADMIN_CHAT_ID or str(msg.chat.id) != str(ADMIN_CHAT_ID):
         return
     lang = await get_lang(msg.chat.id)
     await msg.answer("🔄 " + ("Обновляю расписание..." if lang == "ru" else "Updating schedule..."))
@@ -2533,25 +2534,21 @@ async def cmd_health(msg: types.Message):
 async def cmd_admin(msg: types.Message):
     if not ADMIN_CHAT_ID or str(msg.chat.id) != str(ADMIN_CHAT_ID):
         return
-    lang = await get_lang(msg.chat.id)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Обновить расписание" if lang == "ru" else "🔄 Refresh schedule", callback_data="admin:refresh")],
-        [InlineKeyboardButton(text="📊 Проверка бота" if lang == "ru" else "📊 Health check", callback_data="admin:health")],
-        [InlineKeyboardButton(text="📢 Рассылка" if lang == "ru" else "📢 Broadcast", callback_data="admin:broadcast")],
-        [InlineKeyboardButton(text="📊 Статус рассылки" if lang == "ru" else "📊 Digest status", callback_data="adm:st")],
-    ])
-    await msg.answer("Админ-панель:" if lang == "ru" else "Admin panel:", reply_markup=kb)
+    lang = await _safe_admin_lang(msg.chat.id)
+    text = await _admin_panel_text(lang)
+    kb = _admin_panel_keyboard(lang)
+    await msg.answer(text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "admin:refresh")
 async def cb_admin_refresh(callback: types.CallbackQuery):
     if not ADMIN_CHAT_ID or str(callback.from_user.id) != str(ADMIN_CHAT_ID):
         return
-    lang = await get_lang(callback.from_user.id)
-    await callback.message.edit_text("🔄 " + ("Обновляю..." if lang == "ru" else "Updating..."))
+    lang = await _safe_admin_lang(callback.from_user.id)
+    await _safe_edit_text(callback.message, "🔄 " + ("Обновляю..." if lang == "ru" else "Updating..."))
     result = await update_rc_cache(force=True, reason="admin")
     text = tr("refresh_ok", lang, n=result.count) if result.ok else tr("refresh_fail", lang)
-    await callback.message.edit_text(text)
+    await _safe_edit_text(callback.message, text, reply_markup=_admin_section_keyboard("admin:panel", lang))
     await callback.answer()
 
 
@@ -2559,11 +2556,13 @@ async def cb_admin_refresh(callback: types.CallbackQuery):
 async def cb_admin_broadcast(callback: types.CallbackQuery):
     if not ADMIN_CHAT_ID or str(callback.from_user.id) != str(ADMIN_CHAT_ID):
         return
-    lang = await get_lang(callback.from_user.id)
-    await callback.message.edit_text(
+    lang = await _safe_admin_lang(callback.from_user.id)
+    await _safe_edit_text(
+        callback.message,
         "📢 Введите команду:\n/broadcast <текст сообщения>"
         if lang == "ru" else
-        "📢 Enter command:\n/broadcast <message text>"
+        "📢 Enter command:\n/broadcast <message text>",
+        reply_markup=_admin_section_keyboard("admin:panel", lang),
     )
     await callback.answer()
 
@@ -2572,7 +2571,7 @@ async def cb_admin_broadcast(callback: types.CallbackQuery):
 async def cb_admin_health(callback: types.CallbackQuery):
     if not ADMIN_CHAT_ID or str(callback.from_user.id) != str(ADMIN_CHAT_ID):
         return
-    lang = await get_lang(callback.from_user.id)
+    lang = await _safe_admin_lang(callback.from_user.id)
     tg_ok = "✅"
     try:
         await bot.get_me()
@@ -3263,6 +3262,439 @@ async def cb_admin_digest_resume(callback: types.CallbackQuery):
     text = "Возобновление завершено." if final and final["send_completed_at"] else "Возобновление выполнено частично."
     await callback.message.edit_text(text)
     await callback.answer()
+
+# ---------- Admin panel Stage 4 ----------
+def _admin_panel_keyboard(lang):
+    ru = lang == "ru"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=("👥 Пользователи" if ru else "👥 Users"), callback_data="admin:users"),
+         InlineKeyboardButton(text=("📨 Рассылка" if ru else "📨 Digest"), callback_data="admin:digest")],
+        [InlineKeyboardButton(text=("🏁 Расписание" if ru else "🏁 Schedule"), callback_data="admin:schedule"),
+         InlineKeyboardButton(text=("⚙️ Система" if ru else "⚙️ System"), callback_data="admin:system")],
+        [InlineKeyboardButton(text=("🔄 Обновить расписание" if ru else "🔄 Refresh schedule"), callback_data="admin:refresh"),
+         InlineKeyboardButton(text=("📢 Объявление" if ru else "📢 Broadcast"), callback_data="admin:broadcast")],
+    ])
+
+
+def _admin_section_keyboard(section, lang):
+    ru = lang == "ru"
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=("🔄 Обновить" if ru else "🔄 Refresh"), callback_data=section)],
+        [InlineKeyboardButton(text=("⬅️ Назад" if ru else "⬅️ Back"), callback_data="admin:panel")],
+    ])
+
+
+def _pct(num, den):
+    if not den:
+        return "0%"
+    return f"{round(num / den * 100)}%"
+
+
+def _fmt_dt(value):
+    if value is None:
+        return "Нет данных"
+    try:
+        return value.strftime("%d.%m.%Y %H:%M UTC")
+    except Exception:
+        return str(value)
+
+
+async def _admin_users_metrics():
+    if DB_POOL is None:
+        return None
+    try:
+        async with DB_POOL.acquire() as conn:
+            users = await conn.fetchval("SELECT COUNT(*) FROM users") or 0
+            subscribers = await conn.fetchval("SELECT COUNT(*) FROM subscribers WHERE daily = 1") or 0
+            active_1d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= NOW() - INTERVAL '1 day'") or 0
+            active_7d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= NOW() - INTERVAL '7 days'") or 0
+            active_30d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= NOW() - INTERVAL '30 days'") or 0
+            new_7d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE first_seen >= NOW() - INTERVAL '7 days'") or 0
+            new_30d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE first_seen >= NOW() - INTERVAL '30 days'") or 0
+            langs = await conn.fetch("SELECT COALESCE(lang, 'ru') AS lang, COUNT(*) AS n FROM subscribers GROUP BY 1 ORDER BY n DESC")
+        return {
+            "users": users,
+            "subscribers": subscribers,
+            "active_1d": active_1d,
+            "active_7d": active_7d,
+            "active_30d": active_30d,
+            "new_7d": new_7d,
+            "new_30d": new_30d,
+            "langs": [(r["lang"], r["n"]) for r in langs],
+        }
+    except Exception:
+        return None
+
+
+def _admin_users_text(lang, m):
+    ru = lang == "ru"
+    if m is None:
+        return "👥 " + ("Пользователи\n\nНет данных" if ru else "Users\n\nNo data")
+    langs = ", ".join(f"{name}: {count}" for name, count in m["langs"]) or ("Нет данных" if ru else "No data")
+    return "\n".join([
+        "👥 " + ("Пользователи" if ru else "Users"),
+        "",
+        f"{'Всего пользователей' if ru else 'Total users'}: {m['users']}",
+        f"{'Подписчики' if ru else 'Subscribers'}: {m['subscribers']} ({_pct(m['subscribers'], m['users'])})",
+        f"{'Активные 24ч' if ru else 'Active 24h'}: {m['active_1d']}",
+        f"{'Активные 7д' if ru else 'Active 7d'}: {m['active_7d']}",
+        f"{'Активные 30д' if ru else 'Active 30d'}: {m['active_30d']}",
+        f"{'Новые 7д' if ru else 'New 7d'}: {m['new_7d']}",
+        f"{'Новые 30д' if ru else 'New 30d'}: {m['new_30d']}",
+        f"{'Языки' if ru else 'Languages'}: {langs}",
+    ])
+
+
+async def _admin_digest_metrics():
+    if DB_POOL is None:
+        return None
+    now = datetime.now(timezone.utc)
+    current_week = manual_cycle_key(now)
+    history_limit_week = racing_week_start(now).date().isoformat()
+    try:
+        async with DB_POOL.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key = $1", current_week)
+            status_rows = await conn.fetch("SELECT status, COUNT(*) AS n FROM lmu_week_recipient WHERE week_key = $1 GROUP BY status", current_week)
+            history_rows = await conn.fetch(
+                "SELECT week_key, send_started_at, send_completed_at FROM lmu_week_state WHERE week_key <= $1 ORDER BY week_key DESC LIMIT 10",
+                history_limit_week,
+            )
+            all_status_rows = await conn.fetch("SELECT week_key, status, COUNT(*) AS n FROM lmu_week_recipient GROUP BY week_key, status")
+        counts = {s: 0 for s in ("pending", "sending", "sent", "deferred", "failed", "uncertain", "skipped")}
+        for r in status_rows:
+            if r["status"] in counts:
+                counts[r["status"]] = r["n"]
+        recipients = sum(counts.values())
+        history_map = {}
+        for r in all_status_rows:
+            history_map.setdefault(r["week_key"], {})[r["status"]] = r["n"]
+        history = []
+        for hr in history_rows:
+            wk = hr["week_key"]
+            hc = history_map.get(wk, {})
+            hrecipients = sum(hc.values())
+            hsent = hc.get("sent", 0)
+            history.append((wk, hrecipients, hsent, hr["send_started_at"], hr["send_completed_at"]))
+        return {
+            "week_key": current_week,
+            "row": row,
+            "counts": counts,
+            "recipients": recipients,
+            "history": history,
+        }
+    except Exception:
+        return None
+
+
+def _admin_digest_text(lang, m):
+    ru = lang == "ru"
+    if m is None:
+        return "📨 " + ("Недельная рассылка\n\nНет данных" if ru else "Weekly digest\n\nNo data")
+    counts = m["counts"]
+    recipients = m["recipients"]
+    sent = counts.get("sent", 0)
+    lines = [
+        "📨 " + ("Недельная рассылка" if ru else "Weekly digest"),
+        "",
+        f"{'Неделя' if ru else 'Week'}: {m['week_key']}",
+        f"{'Получатели' if ru else 'Recipients'}: {recipients}",
+        f"{'Отправлено' if ru else 'Sent'}: {counts.get('sent', 0)}",
+        f"{'Ошибки' if ru else 'Errors'}: {counts.get('failed', 0)}",
+        f"{'Ожидающие' if ru else 'Pending'}: {counts.get('pending', 0)}",
+        f"{'Отправка' if ru else 'Sending'}: {counts.get('sending', 0)}",
+        f"{'Отложенные' if ru else 'Deferred'}: {counts.get('deferred', 0)}",
+        f"{'Неопределённые' if ru else 'Uncertain'}: {counts.get('uncertain', 0)}",
+        f"{'Пропущенные' if ru else 'Skipped'}: {counts.get('skipped', 0)}",
+        f"{'Успешность' if ru else 'Success rate'}: {_pct(sent, recipients)}",
+        "",
+        ("История последних 10 недель:" if ru else "Last 10 weeks:"),
+    ]
+    if not m["history"]:
+        lines.append("Нет данных" if ru else "No data")
+    else:
+        for wk, hrecipients, hsent, started, completed in m["history"]:
+            status = "✅" if completed else ("⏳" if started else "—")
+            lines.append(f"{status} {wk}: {hsent}/{hrecipients} ({_pct(hsent, hrecipients)})")
+    row = m["row"]
+    if row is not None:
+        lines.extend([
+            "",
+            f"{'Подтверждение' if ru else 'Confirmation'}: {row.get('control_state', 'Нет данных')}",
+            f"{'Подтверждено' if ru else 'Confirmed at'}: {_fmt_dt(row.get('confirmed_at'))}",
+        ])
+    return "\n".join(lines)
+
+
+async def _admin_schedule_metrics():
+    if DB_POOL is None:
+        return None
+    now = datetime.now(timezone.utc)
+    current_week = racing_week_start(now).date().isoformat()
+    try:
+        async with DB_POOL.acquire() as conn:
+            await conn.fetchval("SELECT 1")
+            week_row = await conn.fetchrow("SELECT control_state, confirmed_at, snapshot_id, control_captured_at FROM lmu_week_state WHERE week_key = $1", current_week)
+            persisted = await conn.fetchrow("SELECT stored_at, load_finished_at, snapshot_id FROM lmu_schedule_state WHERE id = 1")
+        return {
+            "week_row": week_row,
+            "persisted": persisted,
+            "events": len(load_events()),
+        }
+    except Exception:
+        return None
+
+
+def _rc_state():
+    res = _last_rc_attempt
+    if res is None:
+        return "Нет данных"
+    outcome = getattr(res, "outcome", None)
+    if outcome == UpdateOutcome.SUCCESS.value:
+        return "OK"
+    if outcome == UpdateOutcome.SKIPPED_THROTTLE.value:
+        return "Пропущено"
+    return "Ошибка"
+
+
+def _fmt_update_result(res):
+    if res is None:
+        return "Нет данных"
+    try:
+        local = res.finished_at.strftime("%d.%m.%Y %H:%M UTC")
+    except Exception:
+        local = "Нет данных"
+    return f"{local} | {getattr(res, 'reason', '')} | {getattr(res, 'outcome', '')} | {getattr(res, 'count', 0)}" + (f" | {res.error}" if getattr(res, "error", None) else "")
+
+
+def _last_successful_update_text(persisted, in_memory):
+    if in_memory is not None:
+        return _fmt_update_result(in_memory)
+    if persisted is not None and persisted.get("load_finished_at") is not None:
+        return _fmt_dt(persisted["load_finished_at"])
+    if persisted is not None and persisted.get("stored_at") is not None:
+        return _fmt_dt(persisted["stored_at"])
+    return "Нет данных"
+
+
+def _admin_schedule_text(lang, m):
+    ru = lang == "ru"
+    if m is None:
+        return "🏁 " + ("Расписание\n\nНет данных" if ru else "Schedule\n\nNo data")
+    persisted = m.get("persisted") if m else None
+    week_row = m.get("week_row") if m else None
+    rc_state = _rc_state()
+    next_runs = [j.next_run_time for j in scheduler.get_jobs() if getattr(j, "func", None) in (daily_update_job, weekly_cycle) and getattr(j, "next_run_time", None) is not None]
+    next_update = min(next_runs) if next_runs else None
+    lines = [
+        "🏁 " + ("Расписание" if ru else "Schedule"),
+        "",
+        f"{'RaceControl' if ru else 'RaceControl'}: {rc_state}",
+        f"{'Последняя попытка' if ru else 'Last attempt'}: {_fmt_update_result(_last_rc_attempt)}",
+        f"{'Последнее успешное обновление' if ru else 'Last successful update'}: {_last_successful_update_text(persisted, _last_rc_success)}",
+        f"{'Сохранено в БД' if ru else 'Stored in DB'}: {_fmt_dt(persisted['stored_at'] if persisted else None)}",
+        f"{'Следующее обновление' if ru else 'Next update'}: {_fmt_dt(next_update)}",
+        f"{'События' if ru else 'Events'}: {m.get('events', 0)}",
+    ]
+    if week_row is not None:
+        lines.extend([
+            f"{'Состояние недели' if ru else 'Week state'}: {week_row.get('control_state', 'Нет данных')}",
+            f"{'Подтверждено' if ru else 'Confirmed at'}: {_fmt_dt(week_row.get('confirmed_at'))}",
+            f"{'ID снимка' if ru else 'Snapshot ID'}: {week_row.get('snapshot_id') or 'Нет данных'}",
+        ])
+    else:
+        lines.append("Нет данных" if ru else "No data")
+    return "\n".join(lines)
+
+
+async def _admin_system_metrics():
+    if DB_POOL is None:
+        db_ready = False
+        pool_size = None
+        pool_idle = None
+    else:
+        db_ready = False
+        try:
+            async with DB_POOL.acquire() as conn:
+                await conn.fetchval("SELECT 1")
+            db_ready = True
+        except Exception:
+            db_ready = False
+        pool_size = getattr(DB_POOL, "get_size", lambda: None)()
+        pool_idle = getattr(DB_POOL, "get_idle_size", lambda: None)()
+    jobs = scheduler.get_jobs() if scheduler is not None else []
+    next_runs = [j.next_run_time for j in jobs if getattr(j, "next_run_time", None) is not None]
+    next_run = min(next_runs) if next_runs else None
+    last_error = "Нет данных"
+    if _last_rc_attempt is not None and getattr(_last_rc_attempt, "error", None):
+        last_error = _last_rc_attempt.error
+    return {
+        "db_ready": db_ready,
+        "pool_size": pool_size,
+        "pool_idle": pool_idle,
+        "scheduler_running": getattr(scheduler, "running", False),
+        "jobs": len(jobs),
+        "next_run": next_run,
+        "uptime": round(time.monotonic() - _boot_monotonic, 1),
+        "version": APP_VERSION,
+        "last_error": last_error,
+    }
+
+
+def _admin_system_text(lang, m):
+    ru = lang == "ru"
+    if m is None:
+        return "⚙️ " + ("Система\n\nНет данных" if ru else "System\n\nNo data")
+    db_text = "OK" if m["db_ready"] else "Нет данных"
+    pool_text = "Нет данных" if m["pool_size"] is None else f"{m['pool_size']} (idle {m['pool_idle']})"
+    sched_text = ("работает" if m["scheduler_running"] else "остановлен") if ru else ("running" if m["scheduler_running"] else "stopped")
+    return "\n".join([
+        "⚙️ " + ("Система" if ru else "System"),
+        "",
+        f"{'PostgreSQL' if ru else 'PostgreSQL'}: {db_text}",
+        f"{'Пул соединений' if ru else 'Connection pool'}: {pool_text}",
+        f"{'Планировщик' if ru else 'Scheduler'}: {sched_text}",
+        f"{'Задач' if ru else 'Jobs'}: {m['jobs']}",
+        f"{'Ближайшая задача' if ru else 'Next job'}: {_fmt_dt(m['next_run'])}",
+        f"{'Uptime' if ru else 'Uptime'}: {m['uptime']} с",
+        f"{'Версия' if ru else 'Version'}: {m['version']}",
+        f"{'Последняя ошибка' if ru else 'Last error'}: {m['last_error']}",
+    ])
+
+
+async def _safe_admin_lang(chat_id):
+    try:
+        return await get_lang(chat_id)
+    except Exception:
+        return "ru"
+
+
+async def _admin_panel_text(lang):
+    ru = lang == "ru"
+    users = await _admin_users_metrics()
+    digest = await _admin_digest_metrics()
+    schedule = await _admin_schedule_metrics()
+    system = await _admin_system_metrics()
+    u_total = users["users"] if users is not None else None
+    u_subs = users["subscribers"] if users is not None else None
+    d_recipients = digest["recipients"] if digest is not None else None
+    d_sent = digest["counts"].get("sent", 0) if digest is not None else None
+    s_events = schedule["events"] if schedule is not None else None
+    s_rc = _rc_state()
+    return "\n".join([
+        ("Админ-панель" if ru else "Admin panel"),
+        "",
+        ("Краткая сводка:" if ru else "Summary:"),
+        f"👥 {'Пользователи' if ru else 'Users'}: {u_total if u_total is not None else 'Нет данных'} ({'подписчики' if ru else 'subscribers'} {u_subs if u_subs is not None else 'Нет данных'})",
+        f"📨 {'Рассылка' if ru else 'Digest'}: {(d_sent if d_sent is not None else 'Нет данных')}/{(d_recipients if d_recipients is not None else 'Нет данных')} ({_pct(d_sent or 0, d_recipients or 0) if d_recipients is not None else 'Нет данных'})",
+        f"🏁 {'Расписание' if ru else 'Schedule'}: {s_rc}, {'событий' if ru else 'events'} {s_events if s_events is not None else 'Нет данных'}",
+        f"⚙️ {'Система' if ru else 'System'}: {'OK' if system and system['db_ready'] else 'Нет данных'}, uptime {(system['uptime'] if system else 'Нет данных')}",
+    ])
+
+
+async def _safe_edit_text(message, text, reply_markup=None):
+    try:
+        await message.edit_text(text, reply_markup=reply_markup)
+    except TelegramBadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            raise
+
+
+async def _admin_panel_render(target, lang):
+    text = await _admin_panel_text(lang)
+    kb = _admin_panel_keyboard(lang)
+    if hasattr(target, "message") and getattr(target, "message", None) is not None:
+        await _safe_edit_text(target.message, text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+async def _admin_section_render(target, section, lang, text):
+    kb = _admin_section_keyboard(section, lang)
+    if hasattr(target, "message") and getattr(target, "message", None) is not None:
+        await _safe_edit_text(target.message, text, reply_markup=kb)
+        await target.answer()
+    else:
+        await target.answer(text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "admin:panel")
+async def cb_admin_panel(callback: types.CallbackQuery):
+    if not _admin_authorized(callback):
+        return
+    lang = await _safe_admin_lang(callback.from_user.id)
+    await _admin_panel_render(callback, lang)
+
+
+@dp.callback_query(F.data == "admin:users")
+async def cb_admin_users(callback: types.CallbackQuery):
+    if not _admin_authorized(callback):
+        return
+    lang = await _safe_admin_lang(callback.from_user.id)
+    metrics = await _admin_users_metrics()
+    text = _admin_users_text(lang, metrics)
+    await _admin_section_render(callback, "admin:users", lang, text)
+
+
+async def _admin_digest_keyboard(week_key, lang):
+    ru = lang == "ru"
+    rows = [[InlineKeyboardButton(text=("🔄 Обновить" if ru else "🔄 Refresh"), callback_data="admin:digest")],
+            [InlineKeyboardButton(text=("⬅️ Назад" if ru else "⬅️ Back"), callback_data="admin:panel")]]
+    try:
+        row = await get_week_row(week_key)
+        state, _ = await _notification_state(week_key)
+        snapshot_id = str(row["snapshot_id"]) if row and row.get("snapshot_id") else "none"
+        if state == "not_started":
+            token = _make_confirm(WEEKLY_MANUAL_START_AT, week_key, snapshot_id)
+            rows.insert(0, [InlineKeyboardButton(text=("▶️ Запустить рассылку вручную" if ru else "▶️ Start digest manually"), callback_data=f"adm:st:{token}")])
+        elif state == "partial":
+            token = _make_confirm(WEEKLY_MANUAL_RESUME_AT, week_key, snapshot_id)
+            rows.insert(0, [InlineKeyboardButton(text=("↻ Возобновить рассылку" if ru else "↻ Resume digest"), callback_data=f"adm:rs:{token}")])
+    except Exception:
+        pass
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data == "admin:digest")
+async def cb_admin_digest(callback: types.CallbackQuery):
+    if not _admin_authorized(callback):
+        return
+    lang = await _safe_admin_lang(callback.from_user.id)
+    metrics = await _admin_digest_metrics()
+    text = _admin_digest_text(lang, metrics)
+    week_key = metrics["week_key"] if metrics else manual_cycle_key(datetime.now(timezone.utc))
+    kb = await _admin_digest_keyboard(week_key, lang)
+    await _safe_edit_text(callback.message, text, reply_markup=kb)
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "admin:schedule")
+async def cb_admin_schedule(callback: types.CallbackQuery):
+    if not _admin_authorized(callback):
+        return
+    lang = await _safe_admin_lang(callback.from_user.id)
+    metrics = await _admin_schedule_metrics()
+    text = _admin_schedule_text(lang, metrics)
+    await _admin_section_render(callback, "admin:schedule", lang, text)
+
+
+@dp.callback_query(F.data == "admin:system")
+async def cb_admin_system(callback: types.CallbackQuery):
+    if not _admin_authorized(callback):
+        return
+    lang = await _safe_admin_lang(callback.from_user.id)
+    metrics = await _admin_system_metrics()
+    text = _admin_system_text(lang, metrics)
+    await _admin_section_render(callback, "admin:system", lang, text)
+
+
+@dp.callback_query(F.data == "admin:back")
+async def cb_admin_back(callback: types.CallbackQuery):
+    if not _admin_authorized(callback):
+        return
+    lang = await _safe_admin_lang(callback.from_user.id)
+    await _admin_panel_render(callback, lang)
+
 
 # ---------- Web ----------
 async def health(request):

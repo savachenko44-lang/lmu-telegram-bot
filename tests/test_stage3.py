@@ -448,5 +448,80 @@ class ReviewFixTests(BaseCase):
             self.assertEqual(bot.finish_recipient.await_count, 1)
 
 
+class AdminPanelStage4Tests(BaseCase):
+    def test_panel_keyboard_has_two_columns(self):
+        kb = bot._admin_panel_keyboard("ru")
+        self.assertEqual([len(row) for row in kb.inline_keyboard], [2, 2, 2])
+
+    def test_section_keyboard_has_refresh_and_back(self):
+        kb = bot._admin_section_keyboard("admin:users", "ru")
+        self.assertEqual(len(kb.inline_keyboard), 2)
+        self.assertIn("admin:users", kb.inline_keyboard[0][0].callback_data)
+        self.assertEqual(kb.inline_keyboard[1][0].callback_data, "admin:panel")
+
+    def test_pct_zero_denominator(self):
+        self.assertEqual(bot._pct(5, 0), "0%")
+
+    def test_fmt_dt_none(self):
+        self.assertEqual(bot._fmt_dt(None), "Нет данных")
+
+    async def test_admin_panel_unauthorized_is_silent(self):
+        cb = MagicMock()
+        cb.from_user.id = 2
+        cb.answer = AsyncMock()
+        cb.message.edit_text = AsyncMock()
+        with patch.object(bot, "get_lang", new=AsyncMock()):
+            await bot.cb_admin_panel(cb)
+        cb.message.edit_text.assert_not_awaited()
+
+    async def test_admin_system_metrics_without_db(self):
+        bot.DB_POOL = None
+        metrics = await bot._admin_system_metrics()
+        self.assertFalse(metrics["db_ready"])
+        self.assertIsNone(metrics["pool_size"])
+        self.assertEqual(metrics["version"], bot.APP_VERSION)
+
+    async def test_admin_users_text_without_data(self):
+        text = bot._admin_users_text("ru", None)
+        self.assertIn("Нет данных", text)
+
+    async def test_admin_system_text_without_data(self):
+        text = bot._admin_system_text("ru", None)
+        self.assertIn("Нет данных", text)
+
+    def test_rc_state_failed_attempt(self):
+        old_attempt = bot._last_rc_attempt
+        old_success = bot._last_rc_success
+        try:
+            bot._last_rc_success = None
+            bot._last_rc_attempt = types.SimpleNamespace(outcome="failed", error="boom")
+            self.assertEqual(bot._rc_state(), "Ошибка")
+        finally:
+            bot._last_rc_attempt = old_attempt
+            bot._last_rc_success = old_success
+
+    async def test_safe_edit_text_ignores_not_modified(self):
+        message = MagicMock()
+        message.edit_text = AsyncMock(side_effect=bot.TelegramBadRequest(method=MagicMock(), message="message is not modified"))
+        await bot._safe_edit_text(message, "text")
+        message.edit_text.assert_awaited_once()
+
+    async def test_admin_panel_text_without_metrics(self):
+        with patch.object(bot, "_admin_users_metrics", new=AsyncMock(return_value=None)), \
+             patch.object(bot, "_admin_digest_metrics", new=AsyncMock(return_value=None)), \
+             patch.object(bot, "_admin_schedule_metrics", new=AsyncMock(return_value=None)), \
+             patch.object(bot, "_admin_system_metrics", new=AsyncMock(return_value=None)):
+            text = await bot._admin_panel_text("ru")
+        self.assertIn("Нет данных", text)
+        self.assertNotIn(": 0", text)
+
+    async def test_admin_digest_keyboard_not_started(self):
+        row = {"snapshot_id": "snap"}
+        with patch.object(bot, "get_week_row", new=AsyncMock(return_value=row)), \
+             patch.object(bot, "_notification_state", new=AsyncMock(return_value=("not_started", "x"))):
+            kb = await bot._admin_digest_keyboard("2026-12-01", "ru")
+        self.assertTrue(any("adm:st:" in btn.callback_data for row in kb.inline_keyboard for btn in row))
+
+
 if __name__ == "__main__":
     unittest.main()
