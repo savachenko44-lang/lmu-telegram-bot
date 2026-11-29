@@ -18,12 +18,40 @@ from aiogram.filters import Command
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+import hmac
+import logging
+import time
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramEntityTooLarge,
+    TelegramForbiddenError,
+    TelegramMigrateToChat,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
+
+logger = logging.getLogger("lmu_bot")
+
 TOKEN = os.getenv("BOT_TOKEN")
 WEBHOOK_URL = os.getenv("WEBHOOK_URL")
 PORT = int(os.getenv("PORT", "10000"))
 DATABASE_URL = os.getenv("DATABASE_URL")
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 REFRESH_SECRET = os.getenv("REFRESH_SECRET")
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
+_WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+
+if not TOKEN:
+    raise SystemExit("BOT_TOKEN is not set")
+
+def validate_config() -> None:
+    if not WEBHOOK_URL or not WEBHOOK_SECRET:
+        raise SystemExit("WEBHOOK_URL and WEBHOOK_SECRET are required")
+    if WEBHOOK_SECRET and not _WEBHOOK_SECRET_RE.fullmatch(WEBHOOK_SECRET):
+        raise SystemExit("WEBHOOK_SECRET must match ^[A-Za-z0-9_-]{1,256}$")
+
 DATA_DIR = Path(os.getenv("DATA_DIR", str(Path(__file__).parent / "data")))
 SCHEDULE_PATH = Path(__file__).parent / "data" / "schedule.json"
 RC_CACHE_PATH = DATA_DIR / "rc_schedule.json"
@@ -42,6 +70,46 @@ async def dedup_middleware(handler, event, data):
             return None
         _last_update_id = update_id
     return await handler(event, data)
+
+_ACTIVITY_TTL_SECONDS = 3600
+from collections import OrderedDict
+_last_activity: OrderedDict[int, float] = OrderedDict()
+_activity_pending: set[int] = set()
+_ACTIVITY_MAX = 50_000
+_ACTIVITY_PENDING_MAX = 32
+
+def _chat_id_from_update(event) -> int | None:
+    message = getattr(event, "message", None) or getattr(event, "edited_message", None)
+    if message is not None:
+        return message.chat.id
+    callback = getattr(event, "callback_query", None)
+    if callback is not None:
+        return callback.message.chat.id if callback.message else callback.from_user.id
+    return None
+
+@dp.update.outer_middleware()
+async def activity_middleware(handler, event, data):
+    try:
+        chat_id = _chat_id_from_update(event)
+        now = time.monotonic()
+        last = _last_activity.get(chat_id)
+        if (chat_id is not None and chat_id not in _activity_pending
+                and len(_activity_pending) < _ACTIVITY_PENDING_MAX
+                and (last is None or now - last >= _ACTIVITY_TTL_SECONDS)):
+            _activity_pending.add(chat_id)
+            try:
+                async with asyncio.timeout(0.25):
+                    await track_user(chat_id)
+                _last_activity[chat_id] = time.monotonic()
+                _last_activity.move_to_end(chat_id)
+                while len(_last_activity) > _ACTIVITY_MAX:
+                    _last_activity.popitem(last=False)
+            finally:
+                _activity_pending.discard(chat_id)
+    except Exception as exc:
+        logger.warning("activity tracking failed: %s", type(exc).__name__)
+    return await handler(event, data)
+
 scheduler = AsyncIOScheduler(timezone="UTC")
 DB_POOL = None
 _last_update_id = 0
@@ -190,13 +258,24 @@ async def init_db():
         await conn.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS feedback_mode INTEGER DEFAULT 0")
 
 
-async def subscribe(chat_id):
+async def ensure_subscriber(chat_id):
+    """Создать запись подписчика без явной активации (для новых чатов daily=1 по умолчанию)."""
     async with DB_POOL.acquire() as conn:
         await conn.execute(
             "INSERT INTO subscribers (chat_id) VALUES ($1) ON CONFLICT (chat_id) DO NOTHING",
             chat_id
         )
-        await conn.execute("UPDATE subscribers SET daily=1 WHERE chat_id=$1", chat_id)
+
+
+async def subscribe(chat_id):
+    """Создать запись и явно активировать подписку в одной транзакции."""
+    async with DB_POOL.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "INSERT INTO subscribers (chat_id) VALUES ($1) ON CONFLICT (chat_id) DO NOTHING",
+                chat_id
+            )
+            await conn.execute("UPDATE subscribers SET daily=1 WHERE chat_id=$1", chat_id)
 
 
 async def track_user(chat_id):
@@ -208,9 +287,15 @@ async def track_user(chat_id):
 
 
 async def unsubscribe(chat_id):
-    await subscribe(chat_id)
+    """Атомарно деактивировать подписку; новый чат создаётся сразу с daily=0."""
     async with DB_POOL.acquire() as conn:
-        await conn.execute("UPDATE subscribers SET daily=0 WHERE chat_id=$1", chat_id)
+        await conn.execute(
+            """
+            INSERT INTO subscribers (chat_id, daily) VALUES ($1, 0)
+            ON CONFLICT (chat_id) DO UPDATE SET daily=0
+            """,
+            chat_id
+        )
 
 
 async def is_subscribed(chat_id):
@@ -219,10 +304,15 @@ async def is_subscribed(chat_id):
     return row is not None
 
 
-async def all_subscribers():
+async def all_subscribers(only_daily: bool = False):
     async with DB_POOL.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT chat_id, notify_24h, notify_1h, notify_start, daily, tz, offset_minutes, lang FROM subscribers"
+            """
+            SELECT chat_id, notify_24h, notify_1h, notify_start, daily, tz, offset_minutes, lang
+            FROM subscribers
+            WHERE (NOT $1::boolean) OR daily = 1
+            """,
+            only_daily,
         )
     return [tuple(r.values()) for r in rows]
 
@@ -236,7 +326,7 @@ async def get_tz(chat_id):
 async def get_offset_minutes(chat_id):
     async with DB_POOL.acquire() as conn:
         row = await conn.fetchrow("SELECT offset_minutes FROM subscribers WHERE chat_id=$1", chat_id)
-    return row["offset_minutes"] if row else 0
+    return (row["offset_minutes"] or 0) if row else 0
 
 
 async def get_lang(chat_id):
@@ -246,7 +336,7 @@ async def get_lang(chat_id):
 
 
 async def set_lang(chat_id, lang):
-    await subscribe(chat_id)
+    await ensure_subscriber(chat_id)
     async with DB_POOL.acquire() as conn:
         await conn.execute("UPDATE subscribers SET lang=$1 WHERE chat_id=$2", lang, chat_id)
 
@@ -258,13 +348,13 @@ async def get_feedback_mode(chat_id):
 
 
 async def set_feedback_mode(chat_id, mode):
-    await subscribe(chat_id)
+    await ensure_subscriber(chat_id)
     async with DB_POOL.acquire() as conn:
         await conn.execute("UPDATE subscribers SET feedback_mode=$1 WHERE chat_id=$2", 1 if mode else 0, chat_id)
 
 
 async def set_tz(chat_id, tz=None, offset_minutes=0):
-    await subscribe(chat_id)
+    await ensure_subscriber(chat_id)
     async with DB_POOL.acquire() as conn:
         await conn.execute(
             "UPDATE subscribers SET tz=$1, offset_minutes=$2 WHERE chat_id=$3",
@@ -282,7 +372,13 @@ def valid_tz(tz):
         return parse_offset(tz) is not None
 
 
+MIN_OFFSET_MINUTES = -12 * 60
+MAX_OFFSET_MINUTES = 14 * 60
+
+
 def parse_offset(s):
+    if not isinstance(s, str):
+        return None
     s = s.strip().replace("UTC", "").replace("utc", "").strip()
     m = re.match(r"^([+-])(\d{1,2})(?::?(\d{2}))?$", s)
     if not m:
@@ -290,27 +386,35 @@ def parse_offset(s):
     sign = 1 if m.group(1) == "+" else -1
     hours = int(m.group(2))
     mins = int(m.group(3)) if m.group(3) else 0
-    return sign * (hours * 60 + mins)
+    if mins >= 60:
+        return None
+    off = sign * (hours * 60 + mins)
+    if not MIN_OFFSET_MINUTES <= off <= MAX_OFFSET_MINUTES:
+        return None
+    return off
+
+
+def resolve_timezone(tz_name, offset_minutes=0):
+    try:
+        if not tz_name or tz_name == "UTC":
+            off = 0 if offset_minutes is None else offset_minutes
+            if not isinstance(off, int) or isinstance(off, bool) or not MIN_OFFSET_MINUTES <= off <= MAX_OFFSET_MINUTES:
+                raise ValueError("invalid offset")
+            hours, minutes = divmod(abs(off), 60)
+            label = f"UTC{'+' if off >= 0 else '-'}{hours}" + (f":{minutes:02d}" if minutes else "")
+            return timezone(timedelta(minutes=off)), label
+        return ZoneInfo(tz_name), tz_name
+    except Exception:
+        logger.warning("invalid stored timezone; falling back to UTC")
+        return timezone.utc, "UTC+0"
 
 
 def get_tzinfo(tz_name, offset_minutes=0):
-    if tz_name == "UTC" and offset_minutes:
-        return timezone(timedelta(minutes=offset_minutes))
-    try:
-        return ZoneInfo(tz_name)
-    except Exception:
-        return timezone(timedelta(minutes=offset_minutes))
+    return resolve_timezone(tz_name, offset_minutes)[0]
 
 
 def tz_label(tz_name, offset_minutes=0):
-    if tz_name and tz_name != "UTC":
-        return tz_name
-    sign = "+" if offset_minutes >= 0 else ""
-    h = offset_minutes // 60
-    m = abs(offset_minutes) % 60
-    if m:
-        return f"UTC{sign}{h}:{m:02d}"
-    return f"UTC{sign}{h}"
+    return resolve_timezone(tz_name, offset_minutes)[1]
 
 
 async def get_tzinfo_for(chat_id):
@@ -338,13 +442,15 @@ async def mark_sent(event_id, chat_id, kind):
 
 async def cleanup_inactive(days=90):
     async with DB_POOL.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM subscribers WHERE chat_id IN (SELECT chat_id FROM users WHERE last_seen < NOW() - INTERVAL '%s days')" % days
+        status = await conn.execute(
+            """
+            DELETE FROM users u
+            WHERE u.last_seen < NOW() - ($1::int * INTERVAL '1 day')
+              AND NOT EXISTS (SELECT 1 FROM subscribers s WHERE s.chat_id = u.chat_id)
+            """,
+            days,
         )
-        await conn.execute(
-            "DELETE FROM users WHERE last_seen < NOW() - INTERVAL '%s days'" % days
-        )
-    print(f"Cleaned up users inactive for {days} days")
+    logger.info("cleanup_inactive: %s (subscribers are never deleted)", status)
 
 
 # ---------- RaceControl parser ----------
@@ -525,7 +631,6 @@ async def update_rc_cache(force=False):
 # ---------- Handlers ----------
 @dp.message(Command("start"))
 async def cmd_start(msg: types.Message):
-    await track_user(msg.chat.id)
     lang = await get_lang(msg.chat.id)
     sub_status = "✅ " + ("Вы подписаны на рассылку" if lang == "ru" else "Ви підписані на розсилку" if lang == "uk" else "You are subscribed")
     if not await is_subscribed(msg.chat.id):
@@ -679,8 +784,8 @@ async def cmd_tz(msg: types.Message):
             await msg.answer(tr("tz_set", lang, tz=tz))
         else:
             await set_tz(msg.chat.id, "UTC", off)
-            sign = "+" if off >= 0 else ""
-            await msg.answer(tr("tz_set", lang, tz=f"UTC{sign}{off//60}:{abs(off)%60:02d}"))
+            label = tz_label("UTC", off)
+            await msg.answer(tr("tz_set", lang, tz=label))
         return
     lang = await get_lang(msg.chat.id)
     tz = await get_tz(msg.chat.id)
@@ -708,8 +813,8 @@ async def cb_tz(callback: types.CallbackQuery):
         await callback.message.edit_text(tr("tz_set", lang, tz=tz))
     else:
         await set_tz(callback.from_user.id, "UTC", off)
-        sign = "+" if off >= 0 else ""
-        await callback.message.edit_text(tr("tz_set", lang, tz=f"UTC{sign}{off//60}:{abs(off)%60:02d}"))
+        label = tz_label("UTC", off)
+        await callback.message.edit_text(tr("tz_set", lang, tz=label))
     await callback.answer()
 
 
@@ -1177,17 +1282,34 @@ async def cmd_broadcast(msg: types.Message):
         return
     text = args[1]
     await msg.answer("🔄 Начинаю рассылку...")
-    subs = await all_subscribers()
+    subs = await all_subscribers(only_daily=True)
     count = 0
+    failed = 0
+    consecutive_failures = 0
     for row in subs:
         chat_id = row[0]
         try:
             await bot.send_message(chat_id, text)
             count += 1
-            await asyncio.sleep(0.05)
-        except Exception:
-            pass
-    await msg.answer(f"✅ Отправлено: {count} пользователям")
+            consecutive_failures = 0
+        except TelegramRetryAfter:
+            failed += 1
+            break  # не продолжать флуд
+        except TelegramEntityTooLarge:
+            failed += 1
+            consecutive_failures = 0
+        except (TelegramNetworkError, TelegramServerError):
+            failed += 1
+            consecutive_failures += 1
+            if consecutive_failures >= 10:
+                break
+        except Exception as exc:
+            failed += 1
+            consecutive_failures = 0
+            logger.warning("broadcast local failure: %s", type(exc).__name__)
+        await asyncio.sleep(0.05)
+    unprocessed = len(subs) - count - failed
+    await msg.answer(f"✅ Отправлено: {count}; ошибок: {failed}; не обработано: {unprocessed}")
 
 
 @dp.message(Command("help"))
@@ -1206,11 +1328,70 @@ async def cmd_help(msg: types.Message):
 
 
 # ---------- Notifications ----------
-async def safe_send(chat_id, text):
-    try:
-        await bot.send_message(chat_id, text)
-    except Exception:
-        await unsubscribe(chat_id)
+PERMANENT_SEND_ERRORS = (
+    "chat not found",
+    "user is deactivated",
+    "bot was blocked by the user",
+)
+
+
+def _is_permanent_send_error(exc: TelegramBadRequest) -> bool:
+    text = (exc.message or "").lower()
+    return any(fragment in text for fragment in PERMANENT_SEND_ERRORS)
+
+
+from enum import Enum
+
+
+class SendResult(Enum):
+    OK = "ok"
+    LOCAL = "local"
+    SYSTEM = "system"
+    FLOOD_STOP = "flood_stop"
+
+
+async def safe_send(chat_id: int, text: str, *, retries: int = 2) -> SendResult:
+    """Возвращает тип результата доставки. Отписывает только при постоянной недоступности чата."""
+    for attempt in range(retries + 1):
+        try:
+            await bot.send_message(chat_id, text)
+            return SendResult.OK
+        except TelegramRetryAfter as exc:
+            if attempt >= retries or exc.retry_after > 30:
+                logger.warning("flood wait %ss for chat %s, skipping", exc.retry_after, chat_id)
+                return SendResult.FLOOD_STOP
+            await asyncio.sleep(exc.retry_after + 1)
+        except TelegramForbiddenError as exc:
+            logger.info("chat %s unreachable, unsubscribing", chat_id)
+            await unsubscribe(chat_id)
+            return SendResult.LOCAL
+        except TelegramBadRequest as exc:
+            if _is_permanent_send_error(exc):
+                logger.info("chat %s permanently unreachable, unsubscribing", chat_id)
+                await unsubscribe(chat_id)
+            else:
+                logger.warning("send to %s rejected: %s", chat_id, type(exc).__name__)
+            return SendResult.LOCAL
+        except TelegramEntityTooLarge:
+            logger.error("message for chat %s exceeds Telegram limits", chat_id)
+            return SendResult.LOCAL
+        except TelegramMigrateToChat as exc:
+            logger.warning("chat %s migrated to %s; manual action required", chat_id, exc.migrate_to_chat_id)
+            return SendResult.LOCAL
+        except TelegramNetworkError as exc:
+            if attempt >= retries:
+                logger.warning("network error sending to %s: %s", chat_id, type(exc).__name__)
+                return SendResult.SYSTEM
+            await asyncio.sleep(2 ** attempt)
+        except TelegramServerError as exc:
+            if attempt >= retries:
+                logger.warning("telegram server error: %s", type(exc).__name__)
+                return SendResult.SYSTEM
+            await asyncio.sleep(2 ** attempt)
+        except TelegramAPIError as exc:
+            logger.warning("unclassified Telegram error: %s", type(exc).__name__)
+            return SendResult.LOCAL
+    return SendResult.LOCAL
 
 
 async def weekly_digest():
@@ -1235,21 +1416,35 @@ async def weekly_digest():
     subs = await all_subscribers()
     if not subs:
         return
-    for chat_id, n24, n1, ns, daily, tz_name, off, lang in subs:
-        if not daily:
-            continue
-        tz = get_tzinfo(tz_name or "UTC", off or 0)
-        label = tz_label(tz_name or "UTC", off or 0)
-        lang = lang or "ru"
-        if not events:
-            text = tr("weekly_empty", lang)
+    consecutive_failures = 0
+    active = [row for row in subs if row[4]]
+    for index, (chat_id, n24, n1, ns, daily, tz_name, off, lang) in enumerate(active):
+        try:
+            tz, label = resolve_timezone(tz_name or "UTC", off)
+            lang = lang or "ru"
+            if not events:
+                text = tr("weekly_empty", lang)
+            else:
+                lines = [tr("weekly_title", lang)]
+                for dt, e in events[:40]:
+                    local = dt.astimezone(tz)
+                    lines.append(f"• {local.strftime('%d.%m %H:%M')} ({label}) — {e['title']} ({e['track']}) [{e['class']}]")
+                text = "\n".join(lines)
+            result = await safe_send(chat_id, text)
+        except Exception:
+            logger.warning("digest failed for chat %s", chat_id)
+            result = SendResult.LOCAL
+
+        if result is SendResult.FLOOD_STOP:
+            logger.warning("digest flood stop; unprocessed=%d", len(active) - index - 1)
+            break
+        if result is not SendResult.SYSTEM:
+            consecutive_failures = 0
         else:
-            lines = [tr("weekly_title", lang)]
-            for dt, e in events[:40]:
-                local = dt.astimezone(tz)
-                lines.append(f"• {local.strftime('%d.%m %H:%M')} ({label}) — {e['title']} ({e['track']}) [{e['class']}]")
-            text = "\n".join(lines)
-        await safe_send(chat_id, text)
+            consecutive_failures += 1
+            if consecutive_failures >= 10:
+                logger.error("digest aborted; unprocessed=%d", len(active) - index - 1)
+                break
         await asyncio.sleep(0.05)
 
 
@@ -1258,12 +1453,39 @@ async def health(request):
     return web.Response(text="ok")
 
 
+REFRESH_MIN_INTERVAL_SECONDS = 60
+_last_refresh_monotonic = None
+_refresh_in_progress = False
+
+
 async def refresh_endpoint(request):
-    token = request.query.get("token")
-    if not REFRESH_SECRET or token != REFRESH_SECRET:
-        return web.Response(status=403, text="Forbidden")
-    n = await update_rc_cache(force=True)
-    return web.json_response({"updated": n})
+    global _last_refresh_monotonic, _refresh_in_progress
+    if not REFRESH_SECRET:
+        return web.json_response({"error": "refresh is not configured"}, status=503)
+
+    token = request.headers.get("X-Refresh-Token", "")
+    if not hmac.compare_digest(token.encode("utf-8"), REFRESH_SECRET.encode("utf-8")):
+        return web.json_response({"error": "forbidden"}, status=403)
+
+    now = time.monotonic()
+    if _refresh_in_progress:
+        return web.json_response({"error": "refresh in progress"}, status=429, headers={"Retry-After": "60"})
+    wait = 0 if _last_refresh_monotonic is None else REFRESH_MIN_INTERVAL_SECONDS - (now - _last_refresh_monotonic)
+    if wait > 0:
+        retry_after = int(wait) + 1
+        return web.json_response(
+            {"error": "too many requests", "retry_after": retry_after},
+            status=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    _last_refresh_monotonic = now
+    _refresh_in_progress = True
+    try:
+        n = await update_rc_cache(force=True)
+        return web.json_response({"updated": n})
+    finally:
+        _refresh_in_progress = False
 
 
 async def metrics(request):
@@ -1275,6 +1497,7 @@ async def metrics(request):
 
 
 async def main():
+    validate_config()
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     await init_db()
     # очистить старые команды (на случай кэша)
@@ -1287,11 +1510,15 @@ async def main():
     asyncio.create_task(update_rc_cache())
 
     app = web.Application()
-    SimpleRequestHandler(dispatcher=dp, bot=bot).register(app, path="/webhook")
+    SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=WEBHOOK_SECRET,
+    ).register(app, path="/webhook")
     setup_application(app, dp, bot=bot)
     app.router.add_get("/", health)
     app.router.add_get("/metrics", metrics)
-    app.router.add_get("/refresh", refresh_endpoint)
+    app.router.add_post("/refresh", refresh_endpoint)
 
     runner = web.AppRunner(app)
     await runner.setup()
@@ -1299,7 +1526,11 @@ async def main():
     await site.start()
 
     if WEBHOOK_URL:
-        await bot.set_webhook(WEBHOOK_URL)
+        await bot.set_webhook(
+            WEBHOOK_URL,
+            secret_token=WEBHOOK_SECRET,
+            drop_pending_updates=False,
+        )
 
     scheduler.add_job(update_rc_cache, "cron", hour=0, minute=5)  # ежедневно в 00:05 UTC
     scheduler.add_job(update_rc_cache, "cron", day_of_week="tue", hour=10, minute=15)
