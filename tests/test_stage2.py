@@ -711,9 +711,8 @@ class MiscTests(BaseCase):
         fake_asyncio = types.SimpleNamespace(
             create_task=asyncio.create_task, Event=_Event, sleep=asyncio.sleep,
             timeout=asyncio.timeout)
-        handler = MagicMock()
         runner = MagicMock()
-        runner.setup = AsyncMock()
+        runner.setup = runner.cleanup = AsyncMock()
         site = MagicMock()
         site.start = AsyncMock()
         scheduler = MagicMock()
@@ -723,7 +722,6 @@ class MiscTests(BaseCase):
                 patch.object(bot.bot, "set_my_commands", new=AsyncMock()), \
                 patch.object(bot.bot, "set_webhook", new=AsyncMock()), \
                 patch.object(bot, "update_rc_cache", new=AsyncMock()), \
-                patch.object(bot, "SimpleRequestHandler", return_value=handler), \
                 patch.object(bot, "setup_application"), \
                 patch.object(bot.web, "AppRunner", return_value=runner), \
                 patch.object(bot.web, "TCPSite", return_value=site), \
@@ -966,13 +964,9 @@ class SubscriptionConsentTests(BaseCase):
         weekly_subs.assert_awaited_once_with(only_daily=True)
 
         broadcast_subs = AsyncMock(return_value=[])
-        msg = MagicMock()
-        msg.chat.id = 1
-        msg.text = "/broadcast hello"
-        msg.answer = AsyncMock()
         with patch.object(bot, "all_subscribers", new=broadcast_subs), \
                 patch.object(bot.bot, "send_message", new=AsyncMock()):
-            await bot.cmd_broadcast(msg)
+            await bot._broadcast("hello", AsyncMock())
         broadcast_subs.assert_awaited_once_with(only_daily=True)
 
     def confirmed_result(self):

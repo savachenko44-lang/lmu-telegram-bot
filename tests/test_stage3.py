@@ -6,8 +6,8 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import types
-import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -42,6 +42,12 @@ def _guarded_connect(self, address):
 socket.socket.connect = _guarded_connect
 
 TUE = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+
+
+class FixedStage3Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return TUE + timedelta(hours=17)
 
 
 def result(start=None, finish=None, snapshot=None, reason="daily"):
@@ -127,7 +133,6 @@ class BaseCase(unittest.IsolatedAsyncioTestCase):
         bot._weekly_dispatch_week = None
         bot._weekly_alerted_week = None
         bot._blocked_control_weeks.clear()
-        bot._confirm_tokens.clear()
         bot._db_schedule_events = None
         self.old_pool = bot.DB_POOL
 
@@ -186,7 +191,7 @@ class H9Tests(BaseCase):
 
         with patch.object(bot, "init_db", new=AsyncMock(
                 side_effect=bot.asyncpg.exceptions.PostgresConnectionError("down"))) as init, \
-                patch.object(bot.time, "monotonic", side_effect=clock), \
+                patch.object(bot, "time", types.SimpleNamespace(monotonic=clock)), \
                 patch.object(bot.asyncio, "sleep", new=AsyncMock()):
             with self.assertRaises(RuntimeError):
                 await bot.init_db_with_retry()
@@ -194,13 +199,8 @@ class H9Tests(BaseCase):
 
     async def test_partial_pool_is_closed(self):
         pool = AsyncMock()
-
-        async def fake_init():
-            bot.DB_POOL = pool
-            raise bot.asyncpg.exceptions.PostgresConnectionError("ddl failed")
-
         with patch.object(bot, "asyncpg", MagicMock(create_pool=AsyncMock(return_value=pool))), \
-                patch.object(bot, "_init_db_schema", new=AsyncMock(side_effect=RuntimeError("ddl"))):
+                patch.object(bot, "validate_schema", new=AsyncMock(side_effect=RuntimeError("schema"))):
             with self.assertRaises(Exception):
                 await bot.init_db()
         pool.close.assert_awaited()
@@ -293,16 +293,21 @@ class RecipientTests(BaseCase):
 
 class AdminTests(BaseCase):
     async def test_confirm_token_one_time_and_expiry(self):
-        token = bot._make_confirm(bot.WEEKLY_MANUAL_START_AT, "2026-12-01", "snap")
-        self.assertEqual(bot._consume_confirm(token, bot.WEEKLY_MANUAL_START_AT, "2026-12-01"), "snap")
-        self.assertIsNone(bot._consume_confirm(token, bot.WEEKLY_MANUAL_START_AT, "2026-12-01"))
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        token = await bot._make_confirm(bot.WEEKLY_MANUAL_START_AT, "2026-12-01", "snap")
+        _, query, args = conn.calls[0]
+        self.assertIn("ON CONFLICT (request_key) DO NOTHING", query)
+        self.assertEqual(args[0], f"digest:{token}")
+        self.assertEqual(args[-1], timedelta(seconds=bot.CONFIRM_TOKEN_TTL_SECONDS))
 
     async def test_stale_admin_button_is_rejected(self):
-        cb = MagicMock()
-        cb.from_user.id = 1
-        cb.data = "adm:st:stale"
-        cb.answer = AsyncMock()
-        cb.message.edit_text = AsyncMock()
+        cb = types.SimpleNamespace(
+            from_user=types.SimpleNamespace(id=1, is_bot=False), data="adm:st:stale",
+            answer=AsyncMock(),
+            message=types.SimpleNamespace(chat=types.SimpleNamespace(id=1, type="private"), message_id=1),
+        )
+        bot.DB_POOL = FakePool(FakeConn())
         with patch.object(bot, "update_rc_cache", new=AsyncMock()) as upd:
             await bot.cb_admin_digest_start(cb)
         upd.assert_not_awaited()
@@ -315,6 +320,7 @@ class AdminTests(BaseCase):
         with patch.object(bot, "claim_notification", new=AsyncMock(return_value=(True, "att"))), \
                 patch.object(bot, "finish_notification", new=AsyncMock()) as finish, \
                 patch.object(bot.bot, "send_message", sent), \
+                patch.object(bot, "datetime", FixedStage3Clock), \
                 patch.object(bot, "_notification_state",
                              new=AsyncMock(return_value=("not_started", "Актуально"))):
             await bot.deliver_admin_notifications()
@@ -329,6 +335,7 @@ class AdminTests(BaseCase):
         with patch.object(bot, "claim_notification", new=AsyncMock(return_value=(True, "att"))), \
              patch.object(bot, "finish_notification", new=AsyncMock()) as finish, \
              patch.object(bot.bot, "send_message", sent), \
+             patch.object(bot, "datetime", FixedStage3Clock), \
              patch.object(bot, "_notification_state",
                           new=AsyncMock(return_value=("not_started", "Актуально"))):
             await bot.deliver_admin_notifications()
@@ -381,7 +388,10 @@ class ReviewFixTests(BaseCase):
     async def test_publish_failure_does_not_change_last_success(self):
         previous = result(reason="startup")
         bot._last_rc_success = previous
-        with patch.object(bot, "publish_schedule", new=AsyncMock(return_value=False)):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(bot, "RC_CACHE_PATH", Path(directory) / "rc_schedule.json"), \
+                patch.object(bot, "datetime", FixedStage3Clock), \
+                patch.object(bot, "publish_schedule", new=AsyncMock(return_value=False)):
             conn = FakeConn()
             bot.DB_POOL = FakePool(conn)
             with patch.object(bot, "fetch_racecontrol_events",
@@ -391,9 +401,10 @@ class ReviewFixTests(BaseCase):
         self.assertIs(bot._last_rc_success, previous)
 
     async def test_confirm_token_expiry(self):
-        token = bot._make_confirm(bot.WEEKLY_MANUAL_RESUME_AT, "2026-12-01", "snap")
-        bot._confirm_tokens[token] = (bot.WEEKLY_MANUAL_RESUME_AT, "2026-12-01", "snap", time.monotonic() - 1)
-        self.assertIsNone(bot._consume_confirm(token, bot.WEEKLY_MANUAL_RESUME_AT, "2026-12-01"))
+        conn = FakeConn(value=None)
+        bot.DB_POOL = FakePool(conn)
+        self.assertFalse(await bot._accept_confirm("token", bot.WEEKLY_MANUAL_RESUME_AT, "2026-12-01", 1, 7))
+        self.assertIn("state='offered' AND expires_at > clock_timestamp()", conn.calls[0][1])
 
     async def test_admin_stats_preserves_stage1_format(self):
         text = bot._stats_text("ru", "01.12.2026 10:30 (UTC+0)")
@@ -518,6 +529,7 @@ class AdminPanelStage4Tests(BaseCase):
     async def test_admin_digest_keyboard_not_started(self):
         row = {"snapshot_id": "snap"}
         with patch.object(bot, "get_week_row", new=AsyncMock(return_value=row)), \
+             patch.object(bot, "_make_confirm", new=AsyncMock(return_value="token")), \
              patch.object(bot, "_notification_state", new=AsyncMock(return_value=("not_started", "x"))):
             kb = await bot._admin_digest_keyboard("2026-12-01", "ru")
         self.assertTrue(any("adm:st:" in btn.callback_data for row in kb.inline_keyboard for btn in row))

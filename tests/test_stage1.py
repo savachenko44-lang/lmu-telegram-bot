@@ -117,10 +117,18 @@ def digest_event(offset_hours=1):
 # ---------------------------------------------------------------- C1
 class ConfigTests(unittest.TestCase):
     def test_webhook_secret_verification(self):
-        handler = bot.SimpleRequestHandler(dispatcher=bot.dp, bot=bot.bot, secret_token="s")
-        self.assertTrue(handler.verify_secret("s", bot.bot))
-        # План C1-T2 содержит опечатку (SendResult.SYSTEM); verify_secret возвращает bool.
-        self.assertFalse(handler.verify_secret("x", bot.bot))
+        request = MagicMock(json=AsyncMock(return_value={"update_id": 1}))
+        header = "X-Telegram-Bot-Api-Secret-Token"
+        with patch.object(bot, "WEBHOOK_SECRET", "s"), \
+                patch.object(bot, "_shutting_down", False), \
+                patch.object(bot.dp, "feed_update", new=AsyncMock()) as feed:
+            request.headers = {header: "x"}
+            with self.assertRaises(web.HTTPUnauthorized):
+                asyncio.run(bot.telegram_webhook(request))
+            feed.assert_not_awaited()
+            request.headers = {header: "s"}
+            self.assertEqual(asyncio.run(bot.telegram_webhook(request)).status, 200)
+            feed.assert_awaited_once()
 
     def test_validate_config_cases(self):
         url = "https://example.invalid/webhook"
@@ -154,9 +162,8 @@ class ConfigTests(unittest.TestCase):
             sleep=asyncio.sleep,
             timeout=asyncio.timeout,
         )
-        handler = MagicMock()
         runner = MagicMock()
-        runner.setup = AsyncMock()
+        runner.setup = runner.cleanup = AsyncMock()
         site = MagicMock()
         site.start = AsyncMock()
         with patch.object(bot, "validate_config") as validate, \
@@ -166,18 +173,17 @@ class ConfigTests(unittest.TestCase):
                 patch.object(bot.bot, "set_my_commands", new=AsyncMock()), \
                 patch.object(bot.bot, "set_webhook", new=AsyncMock()) as set_webhook, \
                 patch.object(bot, "update_rc_cache", new=AsyncMock(return_value=0)), \
-                patch.object(bot, "SimpleRequestHandler", return_value=handler) as handler_cls, \
                 patch.object(bot, "setup_application"), \
-                patch.object(bot.web, "AppRunner", return_value=runner), \
+                patch.object(bot.web, "AppRunner", return_value=runner) as runner_cls, \
                 patch.object(bot.web, "TCPSite", return_value=site), \
                 patch.object(bot, "scheduler", MagicMock()), \
                 patch.object(bot, "asyncio", fake_asyncio):
             asyncio.run(bot.main())
         validate.assert_called_once_with()
-        handler_cls.assert_called_once_with(
-            dispatcher=bot.dp, bot=bot.bot, secret_token="test_secret_value")
-        handler.register.assert_called_once()
-        self.assertEqual(handler.register.call_args.kwargs, {"path": "/webhook"})
+        app = runner_cls.call_args.args[0]
+        route, = [r for r in app.router.routes() if r.resource.canonical == "/webhook"]
+        self.assertEqual(route.method, "POST")
+        self.assertIs(route.handler, bot.telegram_webhook)
         set_webhook.assert_awaited_once_with(
             "https://example.invalid/webhook",
             secret_token="test_secret_value",
@@ -479,41 +485,34 @@ class BroadcastFilterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("daily = 1", captured["query"])
 
     async def test_broadcast_only_active(self):
-        msg = MagicMock()
-        msg.chat.id = 1
-        msg.text = "/broadcast hello"
-        msg.answer = AsyncMock()
+        reply = AsyncMock()
         sent = AsyncMock()
         # Фейк имитирует уже отфильтрованный SQL-ом результат (daily=0 исключён).
         with patch.object(bot, "all_subscribers", new=AsyncMock(return_value=[row(2), row(3)])) as subs, \
+                patch.object(bot, "is_subscribed", new=AsyncMock(return_value=True)), \
                 patch.object(bot.bot, "send_message", sent), \
                 patch.object(bot.asyncio, "sleep", new=AsyncMock()):
-            await bot.cmd_broadcast(msg)
+            await bot._broadcast("hello", reply)
         subs.assert_awaited_once_with(only_daily=True)
         self.assertEqual({call.args[0] for call in sent.await_args_list}, {2, 3})
-        self.assertIn("Отправлено: 2", msg.answer.await_args.args[0])
+        self.assertIn("Отправлено: 2", reply.await_args.args[0])
 
     async def test_broadcast_breaker(self):
-        msg = MagicMock()
-        msg.chat.id = 1
-        msg.text = "/broadcast hello"
-        msg.answer = AsyncMock()
+        reply = AsyncMock()
         rows = [row(i) for i in range(2, 13)]
         sent = AsyncMock(side_effect=make_exc(TelegramNetworkError))
         with patch.object(bot, "all_subscribers", new=AsyncMock(return_value=rows)), \
+                patch.object(bot, "is_subscribed", new=AsyncMock(return_value=True)), \
                 patch.object(bot.bot, "send_message", sent), \
                 patch.object(bot.asyncio, "sleep", new=AsyncMock()):
-            await bot.cmd_broadcast(msg)
+            await bot._broadcast("hello", reply)
         self.assertEqual(sent.await_count, 10)
-        answer = msg.answer.await_args.args[0]
+        answer = reply.await_args.args[0]
         self.assertIn("ошибок: 10", answer)
         self.assertIn("не обработано: 1", answer)
 
     async def test_broadcast_stops_on_retry_after(self):
-        msg = MagicMock()
-        msg.chat.id = 1
-        msg.text = "/broadcast hello"
-        msg.answer = AsyncMock()
+        reply = AsyncMock()
 
         def effect(chat_id, text):
             if chat_id == 2:
@@ -522,11 +521,12 @@ class BroadcastFilterTests(unittest.IsolatedAsyncioTestCase):
 
         sent = AsyncMock(side_effect=effect)
         with patch.object(bot, "all_subscribers", new=AsyncMock(return_value=[row(2), row(3), row(4)])), \
+                patch.object(bot, "is_subscribed", new=AsyncMock(return_value=True)), \
                 patch.object(bot.bot, "send_message", sent), \
                 patch.object(bot.asyncio, "sleep", new=AsyncMock()):
-            await bot.cmd_broadcast(msg)
+            await bot._broadcast("hello", reply)
         self.assertEqual(sent.await_count, 1)
-        self.assertIn("ошибок: 1", msg.answer.await_args.args[0])
+        self.assertIn("ошибок: 1", reply.await_args.args[0])
 
 
 # ---------------------------------------------------------------- M6
@@ -917,16 +917,11 @@ class SubscriptionLifecycleTests(unittest.IsolatedAsyncioTestCase):
 # ------------------------------------------------- review: real webhook handler over HTTP
 class WebhookHttpTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.dispatcher = MagicMock()
-        self.dispatcher.feed_raw_update = AsyncMock(return_value=None)
-        self.dispatcher.feed_webhook_update = AsyncMock(return_value=None)
-        self.handler = bot.SimpleRequestHandler(
-            dispatcher=self.dispatcher,
-            bot=bot.bot,
-            secret_token="s3cret",
-        )
+        self.feed = self.enterContext(patch.object(bot.dp, "feed_update", new=AsyncMock()))
+        self.enterContext(patch.object(bot, "WEBHOOK_SECRET", "s3cret"))
+        self.enterContext(patch.object(bot, "_shutting_down", False))
         app = web.Application()
-        self.handler.register(app, path="/webhook")
+        app.router.add_post("/webhook", bot.telegram_webhook)
         self.client = TestClient(TestServer(app))
         await self.client.start_server()
 
@@ -947,24 +942,22 @@ class WebhookHttpTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_secret_returns_401(self):
         resp = await self.client.post("/webhook", json=self.payload())
         self.assertEqual(resp.status, 401)
-        self.dispatcher.feed_raw_update.assert_not_awaited()
+        self.feed.assert_not_awaited()
 
     async def test_wrong_secret_returns_401(self):
         resp = await self.client.post(
             "/webhook", json=self.payload(),
             headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"})
         self.assertEqual(resp.status, 401)
-        self.dispatcher.feed_raw_update.assert_not_awaited()
+        self.feed.assert_not_awaited()
 
     async def test_correct_secret_processes_update(self):
         resp = await self.client.post(
             "/webhook", json=self.payload(),
             headers={"X-Telegram-Bot-Api-Secret-Token": "s3cret"})
         self.assertEqual(resp.status, 200)
-        await asyncio.sleep(0.01)
-        self.dispatcher.feed_raw_update.assert_awaited_once()
-        self.assertEqual(
-            self.dispatcher.feed_raw_update.await_args.kwargs["update"]["update_id"], 100)
+        self.feed.assert_awaited_once()
+        self.assertEqual(self.feed.await_args.args[1].update_id, 100)
 
     async def test_get_not_allowed(self):
         resp = await self.client.get("/webhook")

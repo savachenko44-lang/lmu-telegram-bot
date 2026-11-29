@@ -1,8 +1,39 @@
 -- Stage 3 persistent state for LMU Schedule Bot.
 -- Apply manually by the owner after review and backup. Never applied by the bot.
--- This migration is idempotent and does not modify existing user tables.
+-- This migration is idempotent and does not change existing user rows.
 
 BEGIN;
+
+-- Legacy application tables. They are created by the migration owner so the
+-- application role does not need DDL privileges at startup.
+CREATE TABLE IF NOT EXISTS subscribers (
+    chat_id BIGINT PRIMARY KEY,
+    notify_24h INTEGER DEFAULT 1,
+    notify_1h INTEGER DEFAULT 1,
+    notify_start INTEGER DEFAULT 1,
+    daily INTEGER DEFAULT 1,
+    tz TEXT DEFAULT 'UTC',
+    offset_minutes INTEGER DEFAULT 0,
+    lang TEXT DEFAULT 'ru',
+    feedback_mode INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS sent (
+    event_id TEXT,
+    chat_id BIGINT,
+    kind TEXT,
+    PRIMARY KEY (event_id, chat_id, kind)
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    chat_id BIGINT PRIMARY KEY,
+    first_seen TIMESTAMPTZ DEFAULT NOW(),
+    last_seen TIMESTAMPTZ DEFAULT NOW()
+);
+
+ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS lang TEXT DEFAULT 'ru';
+ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS feedback_mode INTEGER DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ DEFAULT NOW();
 
 CREATE TABLE IF NOT EXISTS lmu_schema_meta (
     version    INTEGER PRIMARY KEY,
@@ -143,6 +174,22 @@ END $$;
 
 -- No broad GRANT is provided here. The owner grants least-privilege permissions
 -- to the confirmed application role manually after RLS policy review.
+
+ALTER TABLE subscribers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE sent ENABLE ROW LEVEL SECURITY;
+ALTER TABLE users ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON subscribers, sent, users FROM PUBLIC;
+
+DO $$
+DECLARE role_name TEXT;
+BEGIN
+    FOREACH role_name IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role_name) THEN
+            EXECUTE format('REVOKE ALL ON subscribers, sent, users FROM %I', role_name);
+        END IF;
+    END LOOP;
+END $$;
 
 INSERT INTO lmu_schema_meta(version) VALUES (1) ON CONFLICT DO NOTHING;
 

@@ -10,6 +10,7 @@ import signal
 import tempfile
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from enum import Enum
@@ -26,7 +27,7 @@ from aiogram.types import InlineQueryResultArticle, InputTextMessageContent, Buf
 from aiogram.types import BotCommand, BotCommandScopeChat
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import Command
-from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiogram.webhook.aiohttp_server import setup_application
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
@@ -38,6 +39,8 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+
+from db_schema import SchemaError, validate_app_schema
 
 logger = logging.getLogger("lmu_bot")
 
@@ -107,19 +110,66 @@ bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 
+def _sender_id(obj) -> int | None:
+    """Return the ID of the actual human sender."""
+    user = getattr(obj, "from_user", None)
+    uid = getattr(user, "id", None)
+    if type(uid) is int and uid > 0 and getattr(user, "is_bot", None) is False:
+        return uid
+    return None
+
+
+def _admin_in_private_chat(sender, message) -> bool:
+    uid = _sender_id(sender)
+    chat = getattr(message, "chat", None)
+    return (
+        uid is not None and str(uid) == ADMIN_CHAT_ID
+        and not isinstance(message, types.InaccessibleMessage)
+        and getattr(chat, "type", None) == "private" and getattr(chat, "id", None) == uid
+        and getattr(message, "sender_chat", None) is None
+    )
+
+
+def _is_admin_sender(obj) -> bool:
+    return _admin_in_private_chat(obj, obj)
+
+
+def _admin_authorized(callback) -> bool:
+    return _admin_in_private_chat(callback, getattr(callback, "message", None))
+
+
+# Telegram retains pending updates for at most 24 hours and may choose a new
+# random update_id after a week of inactivity.
+UPDATE_RETRY_WINDOW = timedelta(days=2)
+_SEEN_UPDATE_IDS: OrderedDict[int, float] = OrderedDict()
+_IN_FLIGHT_UPDATES: set[int] = set()
+_SEEN_UPDATE_LIMIT = 10000
+WEBHOOK_TIMEOUT_SECONDS = 10
+
+
 @dp.update.outer_middleware()
 async def dedup_middleware(handler, event, data):
-    global _last_update_id
-    update_id = getattr(event, "update_id", None)
-    if update_id is not None:
-        if update_id <= _last_update_id:
-            return None
-        _last_update_id = update_id
-    return await handler(event, data)
+    update_id = event.update_id
+    cutoff = time.monotonic() - UPDATE_RETRY_WINDOW.total_seconds()
+    while _SEEN_UPDATE_IDS and next(iter(_SEEN_UPDATE_IDS.values())) <= cutoff:
+        _SEEN_UPDATE_IDS.popitem(last=False)
+    if update_id in _SEEN_UPDATE_IDS:
+        return None
+    if update_id in _IN_FLIGHT_UPDATES:
+        # The original request can still fail; don't acknowledge its duplicate.
+        raise web.HTTPServiceUnavailable()
+    _IN_FLIGHT_UPDATES.add(update_id)
+    try:
+        result = await handler(event, data)
+    finally:
+        _IN_FLIGHT_UPDATES.discard(update_id)
+    _SEEN_UPDATE_IDS[update_id] = time.monotonic()
+    if len(_SEEN_UPDATE_IDS) > _SEEN_UPDATE_LIMIT:
+        _SEEN_UPDATE_IDS.popitem(last=False)
+    return result
 
 
 _ACTIVITY_TTL_SECONDS = 3600
-from collections import OrderedDict
 _last_activity: OrderedDict[int, float] = OrderedDict()
 _activity_pending: set[int] = set()
 _ACTIVITY_MAX = 50_000
@@ -162,7 +212,6 @@ async def activity_middleware(handler, event, data):
 
 scheduler = AsyncIOScheduler(timezone="UTC")
 DB_POOL = None
-_last_update_id = 0
 
 MONTHS = {"jan":1,"feb":2,"mar":3,"apr":4,"may":5,"jun":6,
           "jul":7,"aug":8,"sep":9,"oct":10,"nov":11,"dec":12}
@@ -548,79 +597,24 @@ def maybe_capture_week_control(result):
 # ---------- DB ----------
 async def init_db():
     global DB_POOL
-    pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5, statement_cache_size=0)
-    DB_POOL = pool
+    pool = await asyncpg.create_pool(
+        DATABASE_URL, min_size=1, max_size=5, statement_cache_size=0,
+        server_settings={"search_path": "pg_catalog, public, pg_temp"},
+    )
     try:
-        await _init_db_schema(pool)
-    except Exception:
+        await validate_schema(pool)
+    except (Exception, asyncio.CancelledError):
         try:
-            await asyncio.wait_for(pool.close(), timeout=5)
-        except Exception:
-            pass
-        DB_POOL = None
+            await REAL_WAIT_FOR(pool.close(), timeout=5)
+        except (Exception, asyncio.CancelledError):
+            pool.terminate()
         raise
+    DB_POOL = pool
 
 
-async def _init_db_schema(pool):
-    async with pool.acquire() as conn:
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS subscribers (
-                chat_id BIGINT PRIMARY KEY,
-                notify_24h INTEGER DEFAULT 1,
-                notify_1h INTEGER DEFAULT 1,
-                notify_start INTEGER DEFAULT 1,
-                daily INTEGER DEFAULT 1,
-                tz TEXT DEFAULT 'UTC',
-                offset_minutes INTEGER DEFAULT 0,
-                lang TEXT DEFAULT 'ru'
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS sent (
-                event_id TEXT,
-                chat_id BIGINT,
-                kind TEXT,
-                PRIMARY KEY (event_id, chat_id, kind)
-            )
-        """)
-        # migration
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                chat_id BIGINT PRIMARY KEY,
-                first_seen TIMESTAMPTZ DEFAULT NOW(),
-                last_seen TIMESTAMPTZ DEFAULT NOW()
-            )
-        """)
-        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_seen TIMESTAMPTZ DEFAULT NOW()")
-        await conn.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS lang TEXT DEFAULT 'ru'")
-        await conn.execute("ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS feedback_mode INTEGER DEFAULT 0")
-
-
-async def validate_schema():
-    """Проверка фактической версии/структуры Stage 3; безопасно пропускается в unit-тестах."""
-    if DB_POOL is None:
-        return True
-    async with DB_POOL.acquire() as conn:
-        row = await conn.fetchrow("SELECT version FROM lmu_schema_meta WHERE version=1")
-        if row is None:
-            raise RuntimeError("stage3 migration is not applied")
-        cols = await conn.fetch(
-            "SELECT table_name, column_name FROM information_schema.columns "
-            "WHERE table_schema = current_schema() AND table_name LIKE 'lmu_%'"
-        )
-        found = {(r["table_name"], r["column_name"]) for r in cols}
-        required = {
-            ("lmu_schedule_state", "snapshot_id"),
-            ("lmu_week_state", "control_captured_at"),
-            ("lmu_week_state", "confirmed_snapshot"),
-            ("lmu_week_state", "load_finished_at"),
-            ("lmu_week_recipient", "next_retry_at"),
-            ("lmu_control_capture", "status"),
-            ("lmu_admin_notification", "state"),
-            ("lmu_job", "lease_until"),
-        }
-        if not required <= found:
-            raise RuntimeError("stage3 schema mismatch")
+async def validate_schema(pool=None):
+    async with (DB_POOL if pool is None else pool).acquire() as conn:
+        await validate_app_schema(conn)
     return True
 
 
@@ -643,7 +637,6 @@ async def init_db_with_retry():
             break
         try:
             await REAL_WAIT_FOR(init_db(), timeout=min(DB_INIT_ATTEMPT_TIMEOUT, left))
-            await validate_schema()
             logger.info("database ready (attempt %s)", attempt)
             return
         except asyncio.CancelledError:
@@ -655,6 +648,8 @@ async def init_db_with_retry():
             left = DB_INIT_TOTAL_BUDGET - (time.monotonic() - started)
             if attempt < DB_INIT_MAX_ATTEMPTS and left > 0:
                 await asyncio.sleep(min(DB_INIT_BACKOFF[attempt - 1], left))
+        except SchemaError:
+            raise
         except Exception as exc:
             raise RuntimeError("permanent database init failure: " + _safe_error(exc)) from exc
     raise RuntimeError("database unavailable: " + (_safe_error(last) if last else "budget exhausted"))
@@ -1258,6 +1253,26 @@ async def unsubscribe(chat_id):
         )
 
 
+async def set_subscription_from_update(chat_id, daily, update_id):
+    """The newest Telegram consent action wins, even on concurrent deliveries."""
+    async with DB_POOL.acquire() as conn:
+        return await conn.fetchval(
+            """
+            INSERT INTO subscribers (chat_id, daily, subscription_update_id, subscription_updated_at)
+            VALUES ($1, $2, $3, clock_timestamp())
+            ON CONFLICT (chat_id) DO UPDATE SET
+                daily = EXCLUDED.daily,
+                subscription_update_id = EXCLUDED.subscription_update_id,
+                subscription_updated_at = clock_timestamp()
+            WHERE subscribers.subscription_update_id IS NULL
+               OR subscribers.subscription_update_id < EXCLUDED.subscription_update_id
+               OR subscribers.subscription_updated_at <= clock_timestamp() - $4::interval
+            RETURNING TRUE
+            """,
+            chat_id, daily, update_id, UPDATE_RETRY_WINDOW,
+        )
+
+
 async def is_subscribed(chat_id):
     async with DB_POOL.acquire() as conn:
         row = await conn.fetchrow("SELECT 1 FROM subscribers WHERE chat_id=$1 AND daily=1", chat_id)
@@ -1610,7 +1625,6 @@ _blocked_control_weeks: set[str] = set()
 _weekly_dispatch_lock = asyncio.Lock()
 _boot_monotonic = time.monotonic()
 _shutting_down = False
-_confirm_tokens: dict[str, tuple[str, str, str, float]] = {}
 
 
 def _validate_events(events, now):
@@ -1988,17 +2002,18 @@ async def weekly_cycle(attempt=1):
 @dp.message(Command("start"))
 async def cmd_start(msg: types.Message):
     lang = await get_lang(msg.chat.id)
+    subscribed = await is_subscribed(msg.chat.id)
     sub_status = "✅ " + ("Вы подписаны на рассылку" if lang == "ru" else "Ви підписані на розсилку" if lang == "uk" else "You are subscribed")
-    if not await is_subscribed(msg.chat.id):
+    if not subscribed:
         sub_status = "❌ " + ("Вы не подписаны. /subscribe" if lang == "ru" else "Ви не підписані. /subscribe" if lang == "uk" else "Not subscribed. /subscribe")
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🏁 " + ("Ближайшие" if lang == "ru" else "Найближчі" if lang == "uk" else "Nearest"), callback_data="menu:next")],
         [InlineKeyboardButton(text="📅 " + ("Расписание Daily" if lang == "ru" else "Розклад Daily" if lang == "uk" else "Schedule Daily"), callback_data="menu:schedule")],
-        [InlineKeyboardButton(text=("✅ Подписаться" if lang == "ru" else "✅ Підписатися" if lang == "uk" else "✅ Subscribe") if not await is_subscribed(msg.chat.id) else ("❌ Отписаться" if lang == "ru" else "❌ Відписатися" if lang == "uk" else "❌ Unsubscribe"), callback_data="menu:sub" if not await is_subscribed(msg.chat.id) else "menu:unsub")],
+        [InlineKeyboardButton(text=("✅ Подписаться" if lang == "ru" else "✅ Підписатися" if lang == "uk" else "✅ Subscribe") if not subscribed else ("❌ Отписаться" if lang == "ru" else "❌ Відписатися" if lang == "uk" else "❌ Unsubscribe"), callback_data="menu:sub" if not subscribed else "menu:unsub")],
         [InlineKeyboardButton(text="⚙️ " + ("Настройки" if lang == "ru" else "Налаштування" if lang == "uk" else "Settings"), callback_data="menu:settings")],
         [InlineKeyboardButton(text="💡 " + ("Обратная связь" if lang == "ru" else "Зворотний зв'язок" if lang == "uk" else "Feedback"), callback_data="menu:feedback")],
     ])
-    if ADMIN_CHAT_ID and str(msg.chat.id) == str(ADMIN_CHAT_ID):
+    if _is_admin_sender(msg):
         kb.inline_keyboard.append([InlineKeyboardButton(text="🔧 Admin", callback_data="menu:admin")])
     await msg.answer(
         tr("start", lang) + f"\n{sub_status}",
@@ -2019,15 +2034,13 @@ async def cb_menu_schedule(callback: types.CallbackQuery):
 
 
 @dp.callback_query(F.data == "menu:sub")
-async def cb_menu_sub(callback: types.CallbackQuery):
-    await callback.answer()
-    await cmd_subscribe(callback.message)
+async def cb_menu_sub(callback: types.CallbackQuery, event_update: types.Update | None = None):
+    await _subscription_callback(callback, 1, event_update)
 
 
 @dp.callback_query(F.data == "menu:unsub")
-async def cb_menu_unsub(callback: types.CallbackQuery):
-    await callback.answer()
-    await cmd_unsubscribe(callback.message)
+async def cb_menu_unsub(callback: types.CallbackQuery, event_update: types.Update | None = None):
+    await _subscription_callback(callback, 0, event_update)
 
 
 @dp.callback_query(F.data == "menu:settings")
@@ -2072,15 +2085,17 @@ async def cb_settings_lang(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "menu:admin")
 async def cb_menu_admin(callback: types.CallbackQuery):
+    if not _admin_authorized(callback):
+        return
+    await _send_admin_panel(callback.message)
     await callback.answer()
-    await cmd_admin(callback.message)
 
 
 @dp.callback_query(F.data == "menu:feedback")
 async def cb_menu_feedback(callback: types.CallbackQuery):
-    await callback.answer()
     lang = await _safe_admin_lang(callback.from_user.id)
     await set_feedback_mode(callback.from_user.id, True)
+    await _try_telegram_reply(callback.answer)
     await callback.message.answer(
         "💡 " + ("Напишите ваше пожелание следующим сообщением." if lang == "ru"
                  else "💡 Напишіть ваше побажання наступним повідомленням." if lang == "uk"
@@ -2354,20 +2369,52 @@ async def cb_next_refresh(callback: types.CallbackQuery):
     await cmd_next(callback.message)
 
 
-@dp.message(Command("subscribe"))
-async def cmd_subscribe(msg: types.Message):
+async def _try_telegram_reply(send, *args, **kwargs):
+    """A Telegram reply is best effort after the durable step has succeeded."""
     try:
-        await subscribe(msg.chat.id)
-        lang = await get_lang(msg.chat.id)
-        await msg.answer(tr("subscribed", lang))
-    except Exception as ex:
-        await msg.answer(f"❌ Ошибка подписки: {ex}")
+        async with asyncio.timeout(2):
+            await send(*args, **kwargs)
+    except (TelegramAPIError, TimeoutError) as exc:
+        logger.warning("Telegram reply failed: %s", type(exc).__name__)
+
+
+async def _change_subscription(message, daily, event_update, callback=None):
+    try:
+        if event_update is None:
+            change = subscribe if daily else unsubscribe
+            await change(message.chat.id)
+            applied = True
+        else:
+            applied = await set_subscription_from_update(message.chat.id, daily, event_update.update_id)
+    except Exception as exc:
+        logger.warning("subscription write failed: %s", type(exc).__name__)
+        if event_update is not None:
+            raise
+        await _try_telegram_reply(message.answer, "Subscription change failed. Please try again later.")
+        return
+
+    if callback is not None:
+        await _try_telegram_reply(callback.answer)
+    if applied:
+        text = tr("subscribed", await _safe_admin_lang(message.chat.id)) if daily else "❌ Вы отписаны от уведомлений."
+        await _try_telegram_reply(message.answer, text)
+
+
+async def _subscription_callback(callback, daily, event_update):
+    if callback.message is None or isinstance(callback.message, types.InaccessibleMessage):
+        await _try_telegram_reply(callback.answer)
+        return
+    await _change_subscription(callback.message, daily, event_update, callback)
+
+
+@dp.message(Command("subscribe"))
+async def cmd_subscribe(msg: types.Message, event_update: types.Update | None = None):
+    await _change_subscription(msg, 1, event_update)
 
 
 @dp.message(Command("unsubscribe"))
-async def cmd_unsubscribe(msg: types.Message):
-    await unsubscribe(msg.chat.id)
-    await msg.answer("❌ Вы отписаны от уведомлений.")
+async def cmd_unsubscribe(msg: types.Message, event_update: types.Update | None = None):
+    await _change_subscription(msg, 0, event_update)
 
 
 @dp.message(Command("lang"))
@@ -2422,7 +2469,7 @@ def get_commands(lang, is_admin=False):
 async def cb_lang(callback: types.CallbackQuery):
     lang = callback.data.split(":", 1)[1]
     await set_lang(callback.from_user.id, lang)
-    is_admin = bool(ADMIN_CHAT_ID) and str(callback.from_user.id) == str(ADMIN_CHAT_ID)
+    is_admin = _admin_authorized(callback)
     try:
         await bot.set_my_commands(get_commands(lang, is_admin), scope=BotCommandScopeChat(chat_id=callback.from_user.id))
     except Exception:
@@ -2439,15 +2486,18 @@ async def cb_lang(callback: types.CallbackQuery):
 
 @dp.message(Command("refresh"))
 async def cmd_refresh(msg: types.Message):
-    if not ADMIN_CHAT_ID or str(msg.chat.id) != str(ADMIN_CHAT_ID):
+    if not _is_admin_sender(msg):
         return
-    lang = await get_lang(msg.chat.id)
-    await msg.answer("🔄 " + ("Обновляю расписание..." if lang == "ru" else "Updating schedule..."))
+    await _enqueue_admin_action(f"message:{msg.chat.id}:{msg.message_id}", "refresh", msg.chat.id)
+
+
+async def _admin_refresh(chat_id, reply, *, edit):
+    lang = await _safe_admin_lang(chat_id)
+    progress = "🔄 " + ("Обновляю расписание..." if lang == "ru" else "Updating schedule...")
+    await reply(progress)
     result = await update_rc_cache(force=True, reason="admin")
-    if result.ok:
-        await msg.answer(tr("refresh_ok", lang, n=result.count))
-    else:
-        await msg.answer(tr("refresh_fail", lang))
+    text = tr("refresh_ok", lang, n=result.count) if result.ok else tr("refresh_fail", lang)
+    await reply(text, reply_markup=_admin_section_keyboard("admin:panel", lang) if edit else None)
 
 
 def _stats_text(lang, last_update):
@@ -2488,7 +2538,7 @@ async def _last_update_label(chat_id):
 
 @dp.message(Command("health"))
 async def cmd_health(msg: types.Message):
-    if not ADMIN_CHAT_ID or str(msg.chat.id) != str(ADMIN_CHAT_ID):
+    if not _is_admin_sender(msg):
         return
     lang = await get_lang(msg.chat.id)
     tg_ok = "✅"
@@ -2532,29 +2582,31 @@ async def cmd_health(msg: types.Message):
 
 @dp.message(Command("admin"))
 async def cmd_admin(msg: types.Message):
-    if not ADMIN_CHAT_ID or str(msg.chat.id) != str(ADMIN_CHAT_ID):
+    if not _is_admin_sender(msg):
         return
-    lang = await _safe_admin_lang(msg.chat.id)
+    await _send_admin_panel(msg)
+
+
+async def _send_admin_panel(message):
+    lang = await _safe_admin_lang(message.chat.id)
     text = await _admin_panel_text(lang)
     kb = _admin_panel_keyboard(lang)
-    await msg.answer(text, reply_markup=kb)
+    await message.answer(text, reply_markup=kb)
 
 
 @dp.callback_query(F.data == "admin:refresh")
 async def cb_admin_refresh(callback: types.CallbackQuery):
-    if not ADMIN_CHAT_ID or str(callback.from_user.id) != str(ADMIN_CHAT_ID):
+    if not _admin_authorized(callback):
         return
-    lang = await _safe_admin_lang(callback.from_user.id)
-    await _safe_edit_text(callback.message, "🔄 " + ("Обновляю..." if lang == "ru" else "Updating..."))
-    result = await update_rc_cache(force=True, reason="admin")
-    text = tr("refresh_ok", lang, n=result.count) if result.ok else tr("refresh_fail", lang)
-    await _safe_edit_text(callback.message, text, reply_markup=_admin_section_keyboard("admin:panel", lang))
-    await callback.answer()
+    message = callback.message
+    await _enqueue_admin_action(f"callback:{callback.id}", "refresh", message.chat.id,
+                                message_id=message.message_id)
+    await _try_telegram_reply(callback.answer)
 
 
 @dp.callback_query(F.data == "admin:broadcast")
 async def cb_admin_broadcast(callback: types.CallbackQuery):
-    if not ADMIN_CHAT_ID or str(callback.from_user.id) != str(ADMIN_CHAT_ID):
+    if not _admin_authorized(callback):
         return
     lang = await _safe_admin_lang(callback.from_user.id)
     await _safe_edit_text(
@@ -2569,7 +2621,7 @@ async def cb_admin_broadcast(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "admin:health")
 async def cb_admin_health(callback: types.CallbackQuery):
-    if not ADMIN_CHAT_ID or str(callback.from_user.id) != str(ADMIN_CHAT_ID):
+    if not _admin_authorized(callback):
         return
     lang = await _safe_admin_lang(callback.from_user.id)
     tg_ok = "✅"
@@ -2655,20 +2707,31 @@ async def inline_query_handler(inline_query: types.InlineQuery):
 
 @dp.message(Command("broadcast"))
 async def cmd_broadcast(msg: types.Message):
-    if not ADMIN_CHAT_ID or str(msg.chat.id) != str(ADMIN_CHAT_ID):
+    if not _is_admin_sender(msg):
         return
     args = (msg.text or "").split(maxsplit=1)
     if len(args) < 2:
         await msg.answer("Использование: /broadcast <текст>")
         return
-    text = args[1]
-    await msg.answer("🔄 Начинаю рассылку...")
+    await _enqueue_admin_action(f"message:{msg.chat.id}:{msg.message_id}", "broadcast", msg.chat.id,
+                                payload={"text": args[1]})
+
+
+async def _broadcast(text, reply):
+    await reply("🔄 Начинаю рассылку...")
     subs = await all_subscribers(only_daily=True)
     count = 0
     failed = 0
     consecutive_failures = 0
     for row in subs:
         chat_id = row[0]
+        try:
+            if not await is_subscribed(chat_id):
+                continue
+        except Exception as exc:
+            failed += 1
+            logger.warning("broadcast subscription check failed: %s", type(exc).__name__)
+            continue
         try:
             await bot.send_message(chat_id, text)
             count += 1
@@ -2690,7 +2753,7 @@ async def cmd_broadcast(msg: types.Message):
             logger.warning("broadcast local failure: %s", type(exc).__name__)
         await asyncio.sleep(0.05)
     unprocessed = len(subs) - count - failed
-    await msg.answer(f"✅ Отправлено: {count}; ошибок: {failed}; не обработано: {unprocessed}")
+    await reply(f"✅ Отправлено: {count}; ошибок: {failed}; не обработано: {unprocessed}")
 
 
 @dp.message(Command("help"))
@@ -3007,40 +3070,140 @@ def future_starts(snapshot, now):
     return found
 
 
-def _make_confirm(mode, week_key, snapshot_id):
-    token = uuid.uuid4().hex[:8]
-    _confirm_tokens[token] = (mode, week_key, snapshot_id, time.monotonic() + CONFIRM_TOKEN_TTL_SECONDS)
+async def _enqueue_admin_action(request_key, kind, chat_id, *, message_id=None,
+                                payload=None, offer_ttl=None):
+    # Telegram message/callback IDs and confirmation tokens also deduplicate
+    # retries after a restart, independently of the in-memory update cache.
+    async with DB_POOL.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO lmu_admin_action (request_key, kind, chat_id, message_id, payload, state, expires_at)
+            VALUES ($1, $2, $3, $4, $5::jsonb,
+                    CASE WHEN $6::interval IS NULL THEN 'pending' ELSE 'offered' END,
+                    clock_timestamp() + $6::interval)
+            ON CONFLICT (request_key) DO NOTHING
+            """,
+            request_key, kind, chat_id, message_id, json.dumps(payload or {}), offer_ttl,
+        )
+
+
+async def _make_confirm(mode, week_key, snapshot_id):
+    token = uuid.uuid4().hex
+    await _enqueue_admin_action(
+        f"digest:{token}", mode, int(ADMIN_CHAT_ID),
+        payload={"week_key": week_key, "snapshot_id": snapshot_id},
+        offer_ttl=timedelta(seconds=CONFIRM_TOKEN_TTL_SECONDS),
+    )
     return token
 
 
-def _consume_confirm(token, mode, week_key):
-    entry = _confirm_tokens.get(token)
-    if not entry:
-        return None
-    got_mode, got_week, snapshot_id, expires = entry
-    _confirm_tokens.pop(token, None)
-    if expires < time.monotonic() or got_mode != mode or got_week != week_key:
-        return None
-    return snapshot_id
+async def _accept_confirm(token, mode, week_key, chat_id, message_id):
+    async with DB_POOL.acquire() as conn:
+        accepted = await conn.fetchval(
+            """
+            UPDATE lmu_admin_action
+               SET state='pending', accepted_at=clock_timestamp(), message_id=$5
+             WHERE request_key=$1 AND kind=$2 AND chat_id=$3 AND payload->>'week_key'=$4
+               AND state='offered' AND expires_at > clock_timestamp()
+            RETURNING TRUE
+            """,
+            f"digest:{token}", mode, chat_id, week_key, message_id,
+        )
+        return accepted or await conn.fetchval(
+            """
+            SELECT TRUE FROM lmu_admin_action
+             WHERE request_key=$1 AND kind=$2 AND chat_id=$3 AND state <> 'offered'
+            """,
+            f"digest:{token}", mode, chat_id,
+        )
 
 
-def _admin_authorized(callback):
-    return (ADMIN_CHAT_ID is not None
-            and str(getattr(callback.from_user, "id", None)) == str(ADMIN_CHAT_ID))
+async def process_admin_action():
+    async with DB_POOL.acquire() as conn:
+        action = await conn.fetchrow("""
+            WITH next_action AS (
+                SELECT request_key FROM lmu_admin_action WHERE state='pending'
+                ORDER BY accepted_at, request_key LIMIT 1 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE lmu_admin_action AS a SET state='running', started_at=clock_timestamp()
+             FROM next_action WHERE a.request_key=next_action.request_key
+            RETURNING a.request_key, a.kind, a.chat_id, a.message_id, a.payload
+            """)
+    if action is None:
+        return False
+
+    state = "completed"
+    try:
+        await _run_admin_action(action)
+    except Exception as exc:
+        # A send may already have happened; an automatic replay could duplicate it.
+        state = "uncertain"
+        logger.warning("admin %s action failed: %s", action["kind"], _safe_error(exc))
+    async with DB_POOL.acquire() as conn:
+        await conn.execute("""
+            UPDATE lmu_admin_action SET state=$2, payload='{}'::jsonb, finished_at=clock_timestamp()
+             WHERE request_key=$1 AND state='running'
+            """, action["request_key"], state)
+    return True
+
+
+async def _run_admin_action(action):
+    chat_id, message_id, kind = action["chat_id"], action["message_id"], action["kind"]
+    if str(chat_id) != ADMIN_CHAT_ID:
+        return
+
+    async def reply(text, reply_markup=None):
+        if message_id is None:
+            await _try_telegram_reply(bot.send_message, chat_id, text, reply_markup=reply_markup)
+        else:
+            await _try_telegram_reply(bot.edit_message_text, chat_id=chat_id, message_id=message_id,
+                                      text=text, reply_markup=reply_markup)
+
+    if kind == "refresh":
+        await _admin_refresh(chat_id, reply, edit=message_id is not None)
+    elif kind == "broadcast":
+        await _broadcast(json.loads(action["payload"])["text"], reply)
+    else:
+        await _run_manual_digest(kind, json.loads(action["payload"]), reply)
+
+
+async def admin_action_worker():
+    while DB_POOL is not None and not _shutting_down:
+        try:
+            if await process_admin_action():
+                continue
+        except Exception as exc:
+            logger.warning("admin action queue unavailable: %s", _safe_error(exc))
+        await asyncio.sleep(1)
+
+
+async def cleanup_admin_actions():
+    async with DB_POOL.acquire() as conn:
+        await conn.execute("""
+            UPDATE lmu_admin_action SET state='uncertain', payload='{}'::jsonb, finished_at=clock_timestamp()
+             WHERE state='running' AND started_at < clock_timestamp() - INTERVAL '1 day'
+            """)
+        await conn.execute("""
+            DELETE FROM lmu_admin_action
+             WHERE (state='offered' AND expires_at <= clock_timestamp())
+                OR (state IN ('completed','uncertain') AND finished_at < clock_timestamp() - INTERVAL '2 days')
+            """)
 
 
 async def _admin_keyboard(week_key, kind):
-    if DB_POOL is None or kind == "completed":
+    # Notifications may be disabled or addressed to a group. Only a private
+    # admin can accept a confirmation, so there is no offer to persist then.
+    if DB_POOL is None or kind == "completed" or not re.fullmatch(r"[1-9][0-9]{0,15}", ADMIN_CHAT_ID or ""):
         return None
     row = await get_week_row(week_key)
     snapshot_id = str(row["snapshot_id"]) if row and row["snapshot_id"] else "none"
     buttons = [[InlineKeyboardButton(text="📊 Статус рассылки", callback_data="adm:st")]]
     if kind == "not_started":
-        token = _make_confirm(WEEKLY_MANUAL_START_AT, week_key, snapshot_id)
+        token = await _make_confirm(WEEKLY_MANUAL_START_AT, week_key, snapshot_id)
         buttons.append([InlineKeyboardButton(
             text="▶️ Запустить рассылку вручную", callback_data=f"adm:st:{token}")])
     elif kind == "partial":
-        token = _make_confirm(WEEKLY_MANUAL_RESUME_AT, week_key, snapshot_id)
+        token = await _make_confirm(WEEKLY_MANUAL_RESUME_AT, week_key, snapshot_id)
         buttons.append([InlineKeyboardButton(
             text="↻ Возобновить рассылку", callback_data=f"adm:rs:{token}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -3184,84 +3347,67 @@ async def cb_admin_digest_status(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm:st:"))
 async def cb_admin_digest_start(callback: types.CallbackQuery):
-    if not _admin_authorized(callback):
-        return
-    now = datetime.now(timezone.utc)
-    key = manual_cycle_key(now)
-    token = callback.data.split(":", 2)[2]
-    snapshot_id = _consume_confirm(token, WEEKLY_MANUAL_START_AT, key)
-    if not snapshot_id:
-        await callback.answer("Кнопка устарела", show_alert=True)
-        return
-    window = manual_send_window(now)
-    if not in_window(now, window):
-        await callback.message.edit_text("Ручное окно закрыто.")
-        await callback.answer()
-        return
-    row = await get_week_row(key)
-    if row is None or row["send_started_at"] is not None:
-        await callback.message.edit_text("Ручной запуск возможен только для не начатой рассылки.")
-        await callback.answer()
-        return
-    if row["manual_hold"] or str(row["snapshot_id"]) != snapshot_id:
-        await callback.message.edit_text("Состояние недели изменилось; кнопка недействительна.")
-        await callback.answer()
-        return
-    result = await update_rc_cache(force=True, reason=WEEKLY_MANUAL_START_AT)
-    now = datetime.now(timezone.utc)
-    if not in_window(now, window) or not await db_week_confirmed(result, now, manual=True):
-        await callback.message.edit_text("Неделя не подтверждена; рассылка не запущена.")
-        await callback.answer()
-        return
-    await confirm_week_snapshot(result, key)
-    await freeze_recipients(key, window[0], window[1])
-    await _persistent_digest(key, window[0], window[1],
-                             future_starts(result.snapshot, now), 1, result, manual=True)
-    final = await get_week_row(key)
-    text = "Ручная рассылка завершена." if final and final["send_completed_at"] else "Ручная рассылка выполнена частично."
-    await callback.message.edit_text(text)
-    await callback.answer()
+    await _queue_manual_digest(callback, WEEKLY_MANUAL_START_AT)
 
 
 @dp.callback_query(F.data.startswith("adm:rs:"))
 async def cb_admin_digest_resume(callback: types.CallbackQuery):
+    await _queue_manual_digest(callback, WEEKLY_MANUAL_RESUME_AT)
+
+
+async def _queue_manual_digest(callback, mode):
     if not _admin_authorized(callback):
         return
-    now = datetime.now(timezone.utc)
-    key = manual_cycle_key(now)
+    key = manual_cycle_key(datetime.now(timezone.utc))
     token = callback.data.split(":", 2)[2]
-    snapshot_id = _consume_confirm(token, WEEKLY_MANUAL_RESUME_AT, key)
-    if not snapshot_id:
-        await callback.answer("Кнопка устарела", show_alert=True)
+    message = callback.message
+    if not await _accept_confirm(token, mode, key, message.chat.id, message.message_id):
+        await _try_telegram_reply(callback.answer, "Кнопка устарела", show_alert=True)
         return
+    await _try_telegram_reply(callback.answer)
+
+
+async def _run_manual_digest(mode, payload, reply):
+    now = datetime.now(timezone.utc)
+    key, snapshot_id = payload["week_key"], payload["snapshot_id"]
     window = manual_send_window(now)
-    if not in_window(now, window):
-        await callback.message.edit_text("Ручное окно закрыто.")
-        await callback.answer()
+    if manual_cycle_key(now) != key or not in_window(now, window):
+        await reply("Ручное окно закрыто.")
         return
     row = await get_week_row(key)
-    if (row is None or row["send_started_at"] is None or row["send_completed_at"]
-            or not row["confirmed_snapshot"] or row["manual_hold"]
-            or str(row["snapshot_id"]) != snapshot_id):
-        await callback.message.edit_text("Возобновление невозможно: нет активной частичной рассылки.")
-        await callback.answer()
+    start = mode == WEEKLY_MANUAL_START_AT
+    if start:
+        if row is None or row["send_started_at"] is not None:
+            await reply("Ручной запуск возможен только для не начатой рассылки.")
+            return
+        if row["manual_hold"] or str(row["snapshot_id"]) != snapshot_id:
+            await reply("Состояние недели изменилось; кнопка недействительна.")
+            return
+    elif (row is None or row["send_started_at"] is None or row["send_completed_at"]
+          or not row["confirmed_snapshot"] or row["manual_hold"] or str(row["snapshot_id"]) != snapshot_id):
+        await reply("Возобновление невозможно: нет активной частичной рассылки.")
         return
-    result = await update_rc_cache(force=True, reason=WEEKLY_MANUAL_RESUME_AT)
+
+    result = await update_rc_cache(force=True, reason=mode)
     now = datetime.now(timezone.utc)
     if not in_window(now, window) or not await db_week_confirmed(result, now, manual=True):
-        await callback.message.edit_text("Снимок не подтверждён; возобновление невозможно.")
-        await callback.answer()
+        await reply("Неделя не подтверждена; рассылка не запущена." if start
+                    else "Снимок не подтверждён; возобновление невозможно.")
         return
-    if result.composition_signature != row["composition_signature"]:
-        await callback.message.edit_text("Состав недели изменился; возобновление с новым снимком запрещено.")
-        await callback.answer()
+    if start:
+        await confirm_week_snapshot(result, key)
+        await freeze_recipients(key, window[0], window[1])
+    elif result.composition_signature != row["composition_signature"]:
+        await reply("Состав недели изменился; возобновление с новым снимком запрещено.")
         return
     await _persistent_digest(key, window[0], window[1],
                              future_starts(result.snapshot, now), 1, result, manual=True)
     final = await get_week_row(key)
-    text = "Возобновление завершено." if final and final["send_completed_at"] else "Возобновление выполнено частично."
-    await callback.message.edit_text(text)
-    await callback.answer()
+    completed = final and final["send_completed_at"]
+    if start:
+        await reply("Ручная рассылка завершена." if completed else "Ручная рассылка выполнена частично.")
+    else:
+        await reply("Возобновление завершено." if completed else "Возобновление выполнено частично.")
 
 # ---------- Admin panel Stage 4 ----------
 def _admin_panel_keyboard(lang):
@@ -3645,10 +3791,10 @@ async def _admin_digest_keyboard(week_key, lang):
         state, _ = await _notification_state(week_key)
         snapshot_id = str(row["snapshot_id"]) if row and row.get("snapshot_id") else "none"
         if state == "not_started":
-            token = _make_confirm(WEEKLY_MANUAL_START_AT, week_key, snapshot_id)
+            token = await _make_confirm(WEEKLY_MANUAL_START_AT, week_key, snapshot_id)
             rows.insert(0, [InlineKeyboardButton(text=("▶️ Запустить рассылку вручную" if ru else "▶️ Start digest manually"), callback_data=f"adm:st:{token}")])
         elif state == "partial":
-            token = _make_confirm(WEEKLY_MANUAL_RESUME_AT, week_key, snapshot_id)
+            token = await _make_confirm(WEEKLY_MANUAL_RESUME_AT, week_key, snapshot_id)
             rows.insert(0, [InlineKeyboardButton(text=("↻ Возобновить рассылку" if ru else "↻ Resume digest"), callback_data=f"adm:rs:{token}")])
     except Exception:
         pass
@@ -3697,6 +3843,28 @@ async def cb_admin_back(callback: types.CallbackQuery):
 
 
 # ---------- Web ----------
+async def telegram_webhook(request):
+    token = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+    if (not WEBHOOK_SECRET or not _WEBHOOK_SECRET_RE.fullmatch(token)
+            or not hmac.compare_digest(token, WEBHOOK_SECRET)):
+        raise web.HTTPUnauthorized()
+    if _shutting_down:
+        raise web.HTTPServiceUnavailable()
+    try:
+        async with asyncio.timeout(WEBHOOK_TIMEOUT_SECONDS):
+            try:
+                update = types.Update.model_validate(await request.json(), context={"bot": bot})
+            except ValueError:
+                raise web.HTTPBadRequest() from None
+            # feed_webhook_update may acknowledge on its own timeout. Use the
+            # dispatcher entry point that propagates completion and errors.
+            await dp.feed_update(bot, update)
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as exc:
+        logger.warning("webhook retry: %s", _safe_error(exc))
+        raise web.HTTPServiceUnavailable() from None
+    return web.json_response({})
+
+
 async def health(request):
     return web.Response(text="ok")
 
@@ -3785,9 +3953,7 @@ async def metrics(request):
 
 async def shutdown():
     """Graceful shutdown: state -> planning -> HTTP -> tasks -> Telegram -> DB."""
-    global _shutting_down
-    if _shutting_down:
-        return
+    global _shutting_down, DB_POOL
     _shutting_down = True
     deadline = time.monotonic() + 25
     try:
@@ -3812,6 +3978,8 @@ async def shutdown():
             await asyncio.wait_for(DB_POOL.close(), timeout=max(0.1, deadline - time.monotonic()))
         except Exception as exc:
             logger.warning("db pool close: %s", _safe_error(exc))
+        finally:
+            DB_POOL = None
 
 
 async def main():
@@ -3822,6 +3990,7 @@ async def main():
     stop_event = asyncio.Event()
 
     def _request_stop(*_args):
+        global _shutting_down
         _shutting_down = True
         stop_event.set()
 
@@ -3838,6 +4007,7 @@ async def main():
 
     await init_db_with_retry()
     if _shutting_down:
+        await shutdown()
         return
     await restore_schedule_from_db()
 
@@ -3849,12 +4019,8 @@ async def main():
     asyncio.create_task(update_rc_cache(reason="startup"))
 
     app = web.Application()
-    SimpleRequestHandler(
-        dispatcher=dp,
-        bot=bot,
-        secret_token=WEBHOOK_SECRET,
-    ).register(app, path="/webhook")
     setup_application(app, dp, bot=bot)
+    app.router.add_post("/webhook", telegram_webhook)
     app.router.add_get("/", health)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/metrics", metrics)
@@ -3876,12 +4042,15 @@ async def main():
     scheduler.add_job(weekly_cycle, "cron", day_of_week="tue",
                       hour=WEEKLY_PREPARE_HOUR, minute=WEEKLY_PREPARE_MINUTE)
     scheduler.add_job(cleanup_inactive, "cron", hour=3, minute=0)
+    scheduler.add_job(cleanup_admin_actions, "cron", hour=3, minute=0)
     scheduler.add_job(reconcile, "interval", minutes=1, id="reconcile")
     scheduler.start()
+    asyncio.create_task(admin_action_worker())
 
     try:
         await stop_event.wait()
     finally:
+        _shutting_down = True
         try:
             await runner.cleanup()
         except Exception as exc:
