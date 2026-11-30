@@ -134,6 +134,7 @@ class BaseCase(unittest.IsolatedAsyncioTestCase):
         bot._weekly_alerted_week = None
         bot._blocked_control_weeks.clear()
         bot._db_schedule_events = None
+        bot._db_schedule_loaded_at = None
         self.old_pool = bot.DB_POOL
 
     def tearDown(self):
@@ -220,7 +221,8 @@ class PublishTests(BaseCase):
         bot.DB_POOL = FakePool(conn)
         attempt = str(bot.uuid.uuid4())
         res = result(finish=TUE + timedelta(hours=11, minutes=5))
-        ok = await bot.publish_schedule(res, attempt)
+        with patch.object(bot, "_db_now", return_value=res.finished_at):
+            ok = await bot.publish_schedule(res, attempt)
         self.assertTrue(ok)
         queries = [c[1] for c in conn.calls]
         self.assertTrue(any("lmu_schedule_state" in q for q in queries))
@@ -229,22 +231,28 @@ class PublishTests(BaseCase):
 
     async def test_incomplete_capture_blocks_trust(self):
         res = result()
-        with patch.object(bot, "get_week_row", new=AsyncMock(return_value={
-                "week_key": "2026-12-01", "manual_hold": False, "control_state": "valid",
-                "control_signature": res.composition_signature,
-                "control_captured_at": TUE + timedelta(hours=9)})), \
-                patch.object(bot, "get_control_capture", new=AsyncMock(return_value={
-                    "status": "failed"})):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        conn.fetchrow = AsyncMock(side_effect=[
+            {"manual_hold": False, "send_completed_at": None, "control_state": "valid",
+             "control_signature": "a" * 64, "control_captured_at": TUE + timedelta(hours=9)},
+            {"status": "failed"},
+        ])
+        with patch.object(bot, "verify_week_confirmation") as verify:
             self.assertFalse(await bot.db_week_confirmed(res, TUE + timedelta(hours=11)))
+            verify.assert_not_called()
 
     async def test_missing_capture_blocks_trust(self):
         res = result()
-        with patch.object(bot, "get_week_row", new=AsyncMock(return_value={
-                "week_key": "2026-12-01", "manual_hold": False, "control_state": "valid",
-                "control_signature": res.composition_signature,
-                "control_captured_at": TUE + timedelta(hours=9)})), \
-                patch.object(bot, "get_control_capture", new=AsyncMock(return_value=None)):
+        conn = FakeConn()
+        bot.DB_POOL = FakePool(conn)
+        conn.fetchrow = AsyncMock(side_effect=[
+            {"manual_hold": False, "send_completed_at": None, "control_state": "valid",
+             "control_signature": "a" * 64, "control_captured_at": TUE + timedelta(hours=9)}, None,
+        ])
+        with patch.object(bot, "verify_week_confirmation") as verify:
             self.assertFalse(await bot.db_week_confirmed(res, TUE + timedelta(hours=11)))
+            verify.assert_not_called()
 
 
 class RecipientTests(BaseCase):
@@ -268,7 +276,9 @@ class RecipientTests(BaseCase):
         conn = FakeConn(row={"week_key": "2026-12-01"})
         bot.DB_POOL = FakePool(conn)
         frozen = await bot.freeze_recipients(
-            "2026-12-01", TUE + timedelta(hours=10, minutes=30), TUE + timedelta(hours=16, minutes=25))
+            "2026-12-01", TUE + timedelta(hours=10, minutes=30), TUE + timedelta(hours=16, minutes=25),
+            conn=conn,
+        )
         self.assertTrue(frozen)
         self.assertTrue(any("lmu_week_recipient" in c[1] for c in conn.calls))
 
@@ -285,7 +295,7 @@ class RecipientTests(BaseCase):
         conn = FakeConn()
         bot.DB_POOL = FakePool(conn)
         await bot.set_recipient_status("2026-12-01", 7, "failed", "bad")
-        query, args = conn.calls[0][1], conn.calls[0][2]
+        _, query, args = next(call for call in conn.calls if "UPDATE lmu_week_recipient" in call[1])
         self.assertIn("status=$3", query)
         self.assertIn("error_code=$4", query)
         self.assertEqual(args, ("2026-12-01", 7, "failed", "bad"))
@@ -314,10 +324,11 @@ class AdminTests(BaseCase):
         cb.answer.assert_awaited()
 
     async def test_notification_delivered_only_after_telegram_confirmation(self):
-        conn = FakeConn(rows=[{"week_key": "2026-12-01", "kind": "final_alert"}])
+        conn = FakeConn(rows=[{"week_key": "2026-12-01", "kind": "final_alert"}], value=FixedStage3Clock.now())
         bot.DB_POOL = FakePool(conn)
         sent = AsyncMock()
         with patch.object(bot, "claim_notification", new=AsyncMock(return_value=(True, "att"))), \
+                patch.object(bot, "_renew_notification", return_value=True), \
                 patch.object(bot, "finish_notification", new=AsyncMock()) as finish, \
                 patch.object(bot.bot, "send_message", sent), \
                 patch.object(bot, "datetime", FixedStage3Clock), \
@@ -329,10 +340,11 @@ class AdminTests(BaseCase):
         self.assertEqual(finish.await_args.args[3], "delivered")
 
     async def test_notification_uncertain_on_unknown_telegram_result(self):
-        conn = FakeConn(rows=[{"week_key": "2026-12-01", "kind": "final_alert"}])
+        conn = FakeConn(rows=[{"week_key": "2026-12-01", "kind": "final_alert"}], value=FixedStage3Clock.now())
         bot.DB_POOL = FakePool(conn)
         sent = AsyncMock(side_effect=RuntimeError("boom"))
         with patch.object(bot, "claim_notification", new=AsyncMock(return_value=(True, "att"))), \
+                patch.object(bot, "_renew_notification", return_value=True), \
              patch.object(bot, "finish_notification", new=AsyncMock()) as finish, \
              patch.object(bot.bot, "send_message", sent), \
              patch.object(bot, "datetime", FixedStage3Clock), \
@@ -415,12 +427,17 @@ class ReviewFixTests(BaseCase):
     async def test_finish_job_is_not_completed_on_retry(self):
         conn = FakeConn()
         bot.DB_POOL = FakePool(conn)
-        await bot.finish_job("weekly_cycle:2026-12-01", "att", "planned")
-        self.assertTrue(any("state=$3" in c[1] and "planned" in c[2] for c in conn.calls))
+        run_at = TUE + timedelta(hours=11)
+        self.assertTrue(await bot.reschedule_job("weekly_cycle:2026-12-01", run_at, attempt_id="att"))
+        _, query, args = conn.calls[0]
+        self.assertIn("run_at=COALESCE($4, run_at), lease_until=NULL", query)
+        self.assertEqual(args[:4], ("weekly_cycle:2026-12-01", "att", "planned", run_at))
 
     async def test_restore_schedule_from_db_sets_authoritative_source(self):
         events = list(result().snapshot)
-        conn = FakeConn(row={"events": events})
+        composition, times = bot.compute_signatures(events)
+        conn = FakeConn(row={"events": events, "source": "racecontrol", "load_finished_at": TUE,
+                             "composition_signature": composition, "times_signature": times})
         bot.DB_POOL = FakePool(conn)
         with patch.object(bot, "_write_cache_atomic", new=MagicMock()):
             ok = await bot.restore_schedule_from_db()
@@ -429,33 +446,35 @@ class ReviewFixTests(BaseCase):
         bot._db_schedule_events = None
 
     async def test_confirm_week_snapshot_accepts_explicit_week_key(self):
-        conn = FakeConn()
+        conn = FakeConn(value=uuid.uuid4())
         bot.DB_POOL = FakePool(conn)
         res = result()
-        ok = await bot.confirm_week_snapshot(res, "2026-12-01")
+        ok = await bot.confirm_week_snapshot(conn, res, "2026-12-01")
         self.assertTrue(ok)
         queries = [c[1] for c in conn.calls]
         self.assertTrue(any("lmu_week_state" in q and "confirmed_snapshot" in q for q in queries))
         self.assertTrue(any("2026-12-01" in str(c[2]) for c in conn.calls))
 
     async def test_retry_after_stops_bulk_send(self):
-        conn = FakeConn()
+        now = TUE + timedelta(hours=11)
+        conn = FakeConn(value=now)
+        conn.fetchrow = AsyncMock(side_effect=[
+            {"kind": "weekly_digest", "run_at": now, "payload": None},
+            {"snapshot_id": uuid.uuid4(), "next_retry_at": None, "send_started_at": now},
+            {"next_retry_at": None, "manual_hold": False},
+        ])
         bot.DB_POOL = FakePool(conn)
         rows = [(1, True, "UTC", 0, "ru", 0), (2, True, "UTC", 0, "ru", 0)]
         with patch.object(bot, "claim_job", new=AsyncMock(return_value=(True, "att"))), \
-             patch.object(bot, "freeze_recipients", new=AsyncMock()), \
+             patch.object(bot, "_owns_job", return_value=True), \
+             patch.object(bot, "_result_from_week", return_value=result()), \
              patch.object(bot, "_digest_rows", new=AsyncMock(return_value=rows)), \
-             patch.object(bot, "db_week_confirmed", new=AsyncMock(return_value=True)), \
+             patch.object(bot, "_check_week", return_value=True), \
              patch.object(bot, "claim_recipient", new=AsyncMock(return_value=True)), \
              patch.object(bot, "send_weekly_message", new=AsyncMock(return_value=("deferred", "retry_after", 10))), \
-             patch.object(bot, "finish_recipient", new=AsyncMock()), \
-             patch.object(bot, "ensure_notification", new=AsyncMock()), \
-             patch.object(bot, "heartbeat_job", new=AsyncMock(return_value="ok")), \
-             patch.object(bot, "is_subscribed", new=AsyncMock(return_value=True)):
-            now = datetime.now(timezone.utc)
-            await bot._persistent_digest(
-                "2026-12-01", now - timedelta(minutes=10),
-                now + timedelta(hours=1), [], 1, result(), manual=False)
+             patch.object(bot, "finish_recipient", return_value=0), \
+             patch.object(bot, "_close_processed_week", return_value=False):
+            await bot._persistent_digest("2026-12-01")
             self.assertEqual(bot.finish_recipient.await_count, 1)
 
 
@@ -527,10 +546,8 @@ class AdminPanelStage4Tests(BaseCase):
         self.assertNotIn(": 0", text)
 
     async def test_admin_digest_keyboard_not_started(self):
-        row = {"snapshot_id": "snap"}
-        with patch.object(bot, "get_week_row", new=AsyncMock(return_value=row)), \
-             patch.object(bot, "_make_confirm", new=AsyncMock(return_value="token")), \
-             patch.object(bot, "_notification_state", new=AsyncMock(return_value=("not_started", "x"))):
+        with patch.object(bot, "_manual_offer", return_value=(bot.WEEKLY_MANUAL_START_AT, "snap")), \
+             patch.object(bot, "_make_confirm", new=AsyncMock(return_value="token")):
             kb = await bot._admin_digest_keyboard("2026-12-01", "ru")
         self.assertTrue(any("adm:st:" in btn.callback_data for row in kb.inline_keyboard for btn in row))
 

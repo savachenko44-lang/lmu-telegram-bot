@@ -214,11 +214,11 @@ class SignatureTests(BaseCase):
         self.assertIsNone(bot.resolve_badge_datetime(30, 2, 10, 0, now))
 
     def test_past_start_is_kept(self):
-        now = now_utc().replace(minute=0, second=0, microsecond=0)
+        now = now_utc().replace(hour=12, minute=0, second=0, microsecond=0)
         badge = now.strftime("%d %b") + " at 10:00am"
         parsed = bot.parse_rc_html(card_html(now.day, now.month, [badge]), now=now)
         self.assertEqual(len(parsed.events), 1)
-        self.assertLess(bot.parse_dt(parsed.events[0]["start_utc"]), now + timedelta(hours=1))
+        self.assertLess(bot.parse_dt(parsed.events[0]["start_utc"]), now)
 
     def test_one_bad_badge_among_thirty_is_partial_failure(self):
         now = now_utc()

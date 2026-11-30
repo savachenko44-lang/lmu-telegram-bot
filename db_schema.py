@@ -28,15 +28,15 @@ _COLUMNS = {
     "lmu_week_state": {
         "text": "week_key control_signature control_state snapshot_hash composition_signature "
                 "times_signature service_version",
-        "uuid": "snapshot_id", "jsonb": "confirmed_snapshot",
-        "bool": "manual_hold", "int4": "attempt_count",
+        "uuid": "snapshot_id", "jsonb": "confirmed_snapshot snapshot_history",
+        "bool": "manual_hold", "int4": "attempt_count system_failures",
         "timestamptz": "control_captured_at control_error_at load_started_at load_finished_at "
                        "schedule_stored_at confirmed_at send_started_at send_completed_at "
                        "recipients_frozen_at final_alert_sent_at next_retry_at updated_at",
     },
     "lmu_week_recipient": {
         "text": "week_key status owner_id message_hash error_code",
-        "int8": "chat_id", "int4": "attempts", "uuid": "attempt_id",
+        "int8": "chat_id", "int4": "attempts", "uuid": "attempt_id", "_uuid": "snapshot_ids",
         "timestamptz": "lease_until next_retry_at claimed_at finished_at updated_at",
     },
     "lmu_job": {
@@ -44,7 +44,7 @@ _COLUMNS = {
         "timestamptz": "run_at lease_until created_at updated_at",
     },
     "lmu_control_capture": {
-        "text": "week_key status owner_id", "uuid": "attempt_id",
+        "text": "week_key status owner_id composition_signature", "uuid": "attempt_id",
         "timestamptz": "started_at completed_at",
     },
     "lmu_admin_notification": {
@@ -67,8 +67,8 @@ _NOT_NULL = {
     "lmu_schema_meta": "applied_at",
     "lmu_schedule_state": "snapshot_id events composition_signature times_signature "
                           "load_started_at load_finished_at stored_at source",
-    "lmu_week_state": "control_state manual_hold attempt_count updated_at",
-    "lmu_week_recipient": "status attempts updated_at",
+    "lmu_week_state": "control_state manual_hold attempt_count updated_at snapshot_history system_failures",
+    "lmu_week_recipient": "status attempts updated_at snapshot_ids",
     "lmu_job": "kind run_at state created_at updated_at",
     "lmu_control_capture": "started_at status",
     "lmu_admin_notification": "state created_at updated_at",
@@ -79,8 +79,9 @@ _DEFAULTS = {
     "lmu_schema_meta": {"applied_at": "now()"},
     "lmu_schedule_state": {"stored_at": "clock_timestamp()", "source": "'racecontrol'::text"},
     "lmu_week_state": {"control_state": "'missing'::text", "manual_hold": "false",
-                       "attempt_count": "0", "updated_at": "now()"},
-    "lmu_week_recipient": {"attempts": "0", "updated_at": "now()"},
+                       "attempt_count": "0", "updated_at": "now()", "system_failures": "0",
+                       "snapshot_history": "'{}'::jsonb"},
+    "lmu_week_recipient": {"attempts": "0", "updated_at": "now()", "snapshot_ids": "'{}'::uuid[]"},
     "lmu_job": {"state": "'planned'::text", "created_at": "now()", "updated_at": "now()"},
     "lmu_admin_notification": {"created_at": "now()", "updated_at": "now()"},
     "lmu_admin_action": {"state": "'pending'::text", "payload": "'{}'::jsonb",
@@ -94,6 +95,7 @@ _DML = {
     "sent": frozenset(("SELECT", "INSERT")),
     "lmu_schema_meta": frozenset(("SELECT",)),
     "lmu_week_state": _READ_WRITE | {"DELETE"},
+    "lmu_control_capture": _READ_WRITE | {"DELETE"},
     "lmu_admin_action": _READ_WRITE | {"DELETE"},
 }
 
@@ -108,7 +110,7 @@ _CONSTRAINTS = {
     "subscribers": ("CHECK (((subscription_update_id IS NULL) = (subscription_updated_at IS NULL)))",),
     "lmu_schedule_state": ("CHECK ((id = 1))",),
     "lmu_week_state": (_allowed_values("control_state", "missing valid error"),
-                       "CHECK ((attempt_count >= 0))"),
+                       "CHECK ((attempt_count >= 0))", "CHECK ((system_failures >= 0))"),
     "lmu_week_recipient": (_WEEK_FK, _allowed_values("status", "pending sending sent deferred failed uncertain skipped"),
                            "CHECK ((attempts >= 0))"),
     "lmu_job": (_WEEK_FK,
@@ -116,7 +118,7 @@ _CONSTRAINTS = {
                 _allowed_values("state", "planned running completed expired abandoned")),
     "lmu_control_capture": (_allowed_values("status", "in_progress committed failed"),),
     "lmu_admin_notification": (_WEEK_FK, _allowed_values("kind", "cycle_start_failed partial_digest final_alert"),
-                               _allowed_values("state", "pending reserved delivered uncertain")),
+                               _allowed_values("state", "pending reserved delivered uncertain suppressed")),
     "lmu_admin_action": (_allowed_values("kind", "refresh broadcast manual_start manual_resume"),
                          _allowed_values("state", "offered pending running completed uncertain")),
 }
@@ -248,6 +250,6 @@ async def validate_app_schema(conn):
     relations = [row["oid"] for row in tables]
     await _check_columns_and_constraints(conn, relations)
     await _check_permissions(conn, relations)
-    versions = await conn.fetch("SELECT version FROM public.lmu_schema_meta WHERE version IN (1, 2)")
-    if {row["version"] for row in versions} != {1, 2}:
-        raise SchemaError("Stage 3 and Stage 5A migrations are required")
+    versions = await conn.fetch("SELECT version FROM public.lmu_schema_meta WHERE version IN (1, 2, 3)")
+    if {row["version"] for row in versions} != {1, 2, 3}:
+        raise SchemaError("Stage 3, Stage 5A and Stage 5B migrations are required")

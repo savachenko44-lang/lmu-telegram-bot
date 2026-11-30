@@ -4,6 +4,7 @@ import asyncio
 import tempfile
 import unittest
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,11 @@ from test_stage5a import bot, callback_update, message_update
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 STAGE3 = (MIGRATIONS / "001_stage3.sql").read_text(encoding="utf-8")
 STAGE5A = (MIGRATIONS / "002_stage5a.sql").read_text(encoding="utf-8")
+STAGE5B = (MIGRATIONS / "003_stage5b.sql").read_text(encoding="utf-8")
 CLIENT_ROLES = ("anon", "authenticated", "service_role", "authenticator")
 HEADERS = {"X-Telegram-Bot-Api-Secret-Token": "test_secret_value"}
+B_TUE = datetime(2025, 1, 7, tzinfo=timezone.utc)
+B_KEY = B_TUE.date().isoformat()
 
 
 @unittest.skipUnless(_test_dsn_ok(), SKIP_REASON)
@@ -57,6 +61,7 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await owner.execute(STAGE3)
                 await owner.execute(STAGE5A)
+                await owner.execute(STAGE5B)
                 cls.created_roles.append("lmu_bot_app")
                 await owner.execute(f"ALTER ROLE lmu_bot_app LOGIN PASSWORD '{cls.password}'")
             finally:
@@ -82,6 +87,8 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
             "TRUNCATE subscribers, users, sent, lmu_schedule_state, lmu_week_state, lmu_control_capture, "
             "lmu_admin_action CASCADE"
         )
+        await self.owner.execute(
+            "DELETE FROM lmu_job WHERE week_key IS NULL; UPDATE lmu_schema_meta SET applied_at=NOW() WHERE version=1")
         self.app_pool = await asyncpg.create_pool(
             self.app_dsn, min_size=1, max_size=5, server_settings={"search_path": "pg_catalog, public, pg_temp"},
         )
@@ -92,6 +99,51 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
         bot._IN_FLIGHT_UPDATES.clear()
         bot._last_activity.clear()
         self.telegram = self.enterContext(patch.object(bot.Bot, "__call__", new=AsyncMock()))
+
+    def stage5b_clock(self, now):
+        self.clock = now
+        test = self
+
+        class FixedClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return test.clock
+
+        self.enterContext(patch.object(bot, "datetime", FixedClock))
+        self.enterContext(patch.object(bot, "_db_now", side_effect=lambda conn: self.clock))
+        self.enterContext(patch.object(bot, "_db_schedule_events", None))
+        self.enterContext(patch.object(bot, "_db_schedule_loaded_at", None))
+        self.enterContext(patch.object(bot, "_last_rc_success", None))
+        self.enterContext(patch.object(bot, "_inflight_task", None))
+        self.enterContext(patch.object(bot, "_write_cache_atomic"))
+
+    async def stage5b_control(self, *, week_row=True):
+        captured = B_TUE + timedelta(hours=9, minutes=45)
+        control = make_result(start=captured, finish=captured, title="Control before update")
+        if week_row:
+            await self.owner.execute(
+                "INSERT INTO lmu_week_state (week_key,control_state,control_signature,control_captured_at)"
+                " VALUES ($1,'valid',$2,$3)", B_KEY, control.composition_signature, captured,
+            )
+        await self.owner.execute(
+            "INSERT INTO lmu_control_capture (week_key,started_at,completed_at,status,composition_signature)"
+            " VALUES ($1,$2,$2,'committed',$3)", B_KEY, captured, control.composition_signature,
+        )
+
+    async def stage5b_prepared(self, *chat_ids, result=None):
+        await self.stage5b_control()
+        await self.owner.execute(
+            "UPDATE lmu_schema_meta SET applied_at=$1 WHERE version=1", B_TUE - timedelta(days=1),
+        )
+        for chat_id in chat_ids:
+            await bot.subscribe(chat_id)
+        if result is None:
+            started = B_TUE + timedelta(hours=10, minutes=25)
+            result = make_result(start=started, finish=started + timedelta(minutes=1), title="Confirmed release")
+        with patch.object(bot, "update_rc_cache", return_value=result) as update:
+            await bot.weekly_cycle()
+        update.assert_awaited_once()
+        return result
 
     async def open_webhook(self):
         app = web.Application()
@@ -123,6 +175,7 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
             for _ in range(2):
                 await self.owner.execute(STAGE3)
                 await self.owner.execute(STAGE5A)
+                await self.owner.execute(STAGE5B)
         finally:
             await self.owner.execute("ROLLBACK")
         self.assertTrue(await bot.validate_schema())
@@ -230,7 +283,7 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
         async def register(*args, **kwargs):
             ready.set()
 
-        async def update_schedule(*, reason, force=False):
+        async def update_schedule(*, reason, force=False, job=None, before_request=None):
             if reason == "admin":
                 restored_action.set()
             return make_result()
@@ -276,12 +329,16 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
                 await bot.mark_sent("event", 42, "digest")
                 self.assertTrue(await bot.already_sent("event", 42, "digest"))
                 capture = await bot.begin_control_capture(TUE + timedelta(hours=9, minutes=50))
-                self.assertTrue(await bot.publish_schedule(make_result(), capture))
+                with patch.object(bot, "_db_now", return_value=make_result().finished_at):
+                    self.assertTrue(await bot.publish_schedule(make_result(), capture))
                 self.assertTrue(await bot.get_control_capture(WEEK_KEY))
-                self.assertTrue(await bot.confirm_week_snapshot(make_result(), WEEK_KEY))
                 now = datetime.now(timezone.utc)
                 allow, end = now - timedelta(hours=1), now + timedelta(hours=1)
-                self.assertTrue(await bot.freeze_recipients(WEEK_KEY, allow, end))
+                async with bot.DB_POOL.acquire() as conn:
+                    async with conn.transaction():
+                        await bot._lock_week(conn, WEEK_KEY)
+                        self.assertTrue(await bot.confirm_week_snapshot(conn, make_result(), WEEK_KEY))
+                        self.assertTrue(await bot.freeze_recipients(WEEK_KEY, allow, end, conn=conn))
                 job_id = f"weekly_digest:{WEEK_KEY}"
                 claimed, job_attempt = await bot.claim_job(job_id, "weekly_digest", WEEK_KEY, now)
                 self.assertTrue(claimed)
@@ -290,10 +347,10 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
                     WEEK_KEY, 42, recipient_attempt, job_id, job_attempt, allow, end))
                 await bot.finish_recipient(WEEK_KEY, 42, recipient_attempt, "sent")
                 await bot.finish_job(job_id, job_attempt)
-                await bot.ensure_notification(WEEK_KEY, "partial_digest")
-                claimed, attempt = await bot.claim_notification(WEEK_KEY, "partial_digest")
+                await bot.ensure_notification(WEEK_KEY)
+                claimed, attempt = await bot.claim_notification(WEEK_KEY, "final_alert")
                 self.assertTrue(claimed)
-                await bot.finish_notification(WEEK_KEY, "partial_digest", attempt, "delivered")
+                await bot.finish_notification(WEEK_KEY, "final_alert", attempt, "delivered")
                 await self.owner.execute("""
                     UPDATE users SET last_seen=NOW()-INTERVAL '120 days' WHERE chat_id=42;
                     INSERT INTO users (chat_id,last_seen) VALUES (43,NOW()-INTERVAL '120 days');
@@ -412,7 +469,10 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
                     (bot.WEEKLY_MANUAL_START_AT, "not_started"),
                     (bot.WEEKLY_MANUAL_RESUME_AT, "partial"))):
                 with self.subTest(kind=expected_kind):
-                    keyboard = await bot._admin_keyboard(WEEK_KEY, state)
+                    # Eligibility is exercised by Stage 5B; here test the durable
+                    # webhook acceptance protocol independently of the chosen date.
+                    with patch.object(bot, "_manual_offer", return_value=(expected_kind, None)):
+                        keyboard = await bot._admin_keyboard(WEEK_KEY, state)
                     action = keyboard.inline_keyboard[1][0].callback_data
                     request_key = f"digest:{action.split(':')[2]}"
                     payload = callback_update(501 + index * 10, action)
@@ -484,3 +544,606 @@ class Stage5aPostgresTests(unittest.IsolatedAsyncioTestCase):
                 await self.owner.execute("GRANT SELECT ON subscribers TO lmu_bot_app")
         self.assertEqual(len(delivered), 1)
         self.assertIn("ошибок: 2", outbound.await_args.args[1])
+
+    async def test_5b_published_daily_is_visible_and_recovers_without_files(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=9, minutes=55))
+        old = make_result(start=self.clock, finish=self.clock, title="Old Daily")
+        await bot.publish_schedule(old)
+        self.assertTrue(await bot.restore_schedule_from_db())
+        new = make_result(start=self.clock, finish=self.clock, title="New Daily")
+        with patch.object(bot, "fetch_racecontrol_events", return_value=bot.ParseResult(list(new.snapshot), {})):
+            bot._write_cache_atomic.side_effect = bot.ScheduleWriteError("disk full")
+            result = await bot.update_rc_cache(force=True)
+        self.assertTrue(result.ok)
+        self.assertEqual(bot.load_events()[0]["title"], "New Daily")
+        self.clock += timedelta(days=3)
+        bot._db_schedule_events = None
+        bot._db_schedule_loaded_at = None
+        self.assertTrue(await bot.restore_schedule_from_db())
+        self.assertEqual(bot.load_events()[0]["title"], "New Daily")
+        await self.owner.execute("UPDATE lmu_schedule_state SET source='WEC'")
+        bot._db_schedule_events = None
+        bot._db_schedule_loaded_at = None
+        self.assertFalse(await bot.restore_schedule_from_db())
+        self.assertEqual(bot.load_events(), [])
+
+    async def test_5b_rejected_publication_preserves_file_and_command_cache(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=9, minutes=50))
+        events = make_result(start=self.clock, finish=self.clock, title="Existing Daily")
+        self.assertTrue(await bot.publish_schedule(events))
+        self.assertTrue(await bot.restore_schedule_from_db())
+        bot._write_cache_atomic.reset_mock()
+        with patch.object(bot, "fetch_racecontrol_events", return_value=bot.ParseResult(list(events.snapshot), {})), \
+                patch.object(bot, "publish_schedule", return_value=False):
+            self.assertFalse((await bot.update_rc_cache(force=True)).ok)
+        bot._write_cache_atomic.assert_not_called()
+        self.assertEqual(bot.load_events()[0]["title"], "Existing Daily")
+        self.assertIsNone(bot._last_rc_success)
+
+    async def test_5b_control_clock_is_read_after_waiting_for_the_capture_row(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=9, minutes=59))
+        capture_id = await bot.begin_control_capture(self.clock)
+        result = make_result(start=self.clock, finish=self.clock, title="Crossing the boundary")
+        reached = asyncio.Event()
+        normal_lock = bot._lock_week
+
+        async def locked(conn, key):
+            await normal_lock(conn, key)
+            reached.set()
+
+        with patch.object(bot, "_lock_week", side_effect=locked), \
+                patch.object(bot, "_db_now", side_effect=lambda conn: self.clock) as clock:
+            async with self.owner.transaction():
+                await self.owner.fetchval("SELECT 1 FROM lmu_control_capture WHERE week_key=$1 FOR UPDATE", B_KEY)
+                publish = asyncio.create_task(bot.publish_schedule(result, capture_id))
+                await asyncio.wait_for(reached.wait(), 2)
+                self.assertFalse(publish.done())
+                clock.assert_not_awaited()
+                self.clock = B_TUE + timedelta(hours=10)
+            self.assertTrue(await publish)
+        self.assertEqual((await bot.get_control_capture(B_KEY))["status"], "failed")
+        self.assertEqual((await bot.get_week_row(B_KEY))["control_state"], "missing")
+        self.assertIsNone(await bot.get_control_capture(bot.control_target_week(self.clock)))
+        self.assertTrue(await bot.restore_schedule_from_db())
+        self.assertEqual(bot.load_events()[0]["title"], "Crossing the boundary")
+
+    async def test_5b_due_time_and_fencing_survive_restart(self):
+        now = await self.owner.fetchval("SELECT clock_timestamp()")
+        job_id = f"weekly_cycle:{B_KEY}"
+        claimed, attempt = await bot.claim_job(job_id, "weekly_cycle", B_KEY, now)
+        self.assertTrue(claimed)
+        future = now + timedelta(minutes=15)
+        self.assertTrue(await bot.reschedule_job(job_id, future, attempt_id=attempt))
+        row = await self.owner.fetchrow("SELECT * FROM lmu_job WHERE job_id=$1", job_id)
+        self.assertEqual(row["run_at"], future)
+        self.assertIsNone(row["lease_until"])
+        self.assertFalse((await bot.claim_job(job_id, "weekly_cycle", B_KEY, now))[0])
+        self.assertFalse(await bot.reschedule_job(job_id, now, attempt_id=attempt))
+        await self.owner.execute("UPDATE lmu_job SET run_at=clock_timestamp() WHERE job_id=$1", job_id)
+        first, second = await asyncio.gather(
+            bot.claim_job(job_id, "weekly_cycle", B_KEY, now),
+            bot.claim_job(job_id, "weekly_cycle", B_KEY, now),
+        )
+        self.assertEqual([first[0], second[0]].count(True), 1)
+
+    async def test_5b_daily_retries_keep_attempt_and_deadline_after_restart(self):
+        now = await self.owner.fetchval("SELECT clock_timestamp()")
+        slot = now.replace(hour=0, minute=25, second=0, microsecond=0)
+        day = slot.date().isoformat()
+        self.stage5b_clock(max(slot, min(now, slot + timedelta(hours=22))))
+        if now < slot:
+            await self.owner.execute(
+                "INSERT INTO lmu_job(job_id,kind,run_at,payload) VALUES "
+                "('daily_update','daily_update',clock_timestamp(),jsonb_build_object('date',$1::text,'attempt',1))",
+                day,
+            )
+        with patch.object(bot, "update_rc_cache", return_value=None) as update, \
+                patch.object(bot, "alert_admin", new=AsyncMock()) as alert:
+            await bot.daily_update_job()
+            row = await self.owner.fetchrow("SELECT * FROM lmu_job WHERE job_id='daily_update'")
+            self.assertEqual(bot._json(row["payload"]), {"date": day, "attempt": 2})
+            self.assertEqual(row["state"], "planned")
+            self.assertEqual(row["run_at"], self.clock + timedelta(minutes=10))
+            self.assertIsNone(row["attempt_id"])
+            await self.owner.execute(
+                "UPDATE lmu_job SET run_at=clock_timestamp()+interval '1 minute' WHERE job_id='daily_update'")
+            await bot._run_daily_retry(day)
+            self.assertEqual(update.await_count, 1)
+            for _ in range(2):
+                await self.owner.execute("UPDATE lmu_job SET run_at=clock_timestamp() WHERE job_id='daily_update'")
+                await bot._run_daily_retry(day)
+            self.assertEqual(update.await_count, 3)
+            alert.assert_awaited_once()
+            self.assertEqual(await self.owner.fetchval("SELECT state FROM lmu_job WHERE job_id='daily_update'"),
+                             "abandoned")
+
+    async def test_5b_startup_recovers_daily_job_after_missed_cron(self):
+        now = await self.owner.fetchval("SELECT clock_timestamp()")
+        slot = now.replace(hour=0, minute=25, second=0, microsecond=0)
+        day = slot.date().isoformat()
+        self.stage5b_clock(slot - timedelta(seconds=1))
+        with patch.object(bot, "scheduler") as scheduler, \
+                patch.object(bot, "_job_update", return_value=None) as update:
+            await bot.reconcile()
+            self.assertIsNone(await self.owner.fetchrow("SELECT * FROM lmu_job WHERE job_id='daily_update'"))
+            self.clock = slot + timedelta(minutes=15)
+            await bot.reconcile()
+            row = await self.owner.fetchrow("SELECT run_at,payload FROM lmu_job WHERE job_id='daily_update'")
+            self.assertEqual(row["run_at"], slot)
+            self.assertEqual(bot._json(row["payload"]), {"date": day, "attempt": 1})
+            update.assert_not_awaited()
+            if now < slot:
+                # SQL claims still enforce the actual database deadline.
+                await self.owner.execute("UPDATE lmu_job SET run_at=clock_timestamp() WHERE job_id='daily_update'")
+                await bot.reconcile()
+            wake = next(call for call in scheduler.add_job.call_args_list
+                        if call.kwargs["args"][0] == "daily_update")
+            await wake.args[0](*wake.kwargs["args"])
+            update.assert_awaited_once()
+            self.assertEqual(update.await_args.args[1], "daily")
+            self.assertEqual(bot._json(await self.owner.fetchval(
+                "SELECT payload FROM lmu_job WHERE job_id='daily_update'")), {"date": day, "attempt": 2})
+
+    async def test_5b_daily_rollover_does_not_run_previous_date(self):
+        now = await self.owner.fetchval("SELECT clock_timestamp()")
+        yesterday = (now.date() - timedelta(days=1)).isoformat()
+        self.stage5b_clock(now.replace(hour=0, minute=40, second=0, microsecond=0))
+        await self.owner.execute(
+            "INSERT INTO lmu_job (job_id,kind,run_at,payload) VALUES "
+            "('daily_update','daily_update',clock_timestamp(),jsonb_build_object('date',$1::text,'attempt',3))",
+            yesterday,
+        )
+        with patch.object(bot, "_job_update", new=AsyncMock()) as update, patch.object(bot, "scheduler"):
+            await bot._run_daily_retry(yesterday)
+            self.assertEqual(await self.owner.fetchval(
+                "SELECT state FROM lmu_job WHERE job_id='daily_update'"), "abandoned")
+            await bot.reconcile()
+            await bot._run_daily_retry(yesterday)
+        update.assert_not_awaited()
+        row = await self.owner.fetchrow("SELECT state,payload FROM lmu_job WHERE job_id='daily_update'")
+        self.assertEqual(row["state"], "planned")
+        self.assertEqual(bot._json(row["payload"]), {"date": now.date().isoformat(), "attempt": 1})
+
+    async def test_5b_stale_daily_worker_cannot_claim_new_utc_date(self):
+        now = await self.owner.fetchval("SELECT clock_timestamp()")
+        yesterday = (now.date() - timedelta(days=1)).isoformat()
+        self.stage5b_clock(now.replace(hour=0, minute=40, second=0, microsecond=0))
+        await self.owner.execute(
+            "INSERT INTO lmu_job (job_id,kind,run_at,payload) VALUES "
+            "('daily_update','daily_update',clock_timestamp(),jsonb_build_object('date',$1::text,'attempt',3))",
+            yesterday,
+        )
+        claim = bot.claim_job
+
+        async def rotate_before_claim(*args, **kwargs):
+            await bot._ensure_daily_job()
+            await self.owner.execute("UPDATE lmu_job SET run_at=clock_timestamp() WHERE job_id='daily_update'")
+            return await claim(*args, **kwargs)
+
+        with patch.object(bot, "claim_job", side_effect=rotate_before_claim), \
+                patch.object(bot, "_job_update", new=AsyncMock()) as update:
+            await bot._run_daily_retry(yesterday)
+        update.assert_not_awaited()
+        row = await self.owner.fetchrow("SELECT state,payload,attempt_id FROM lmu_job WHERE job_id='daily_update'")
+        self.assertEqual(row["state"], "planned")
+        self.assertEqual(bot._json(row["payload"]), {"date": now.date().isoformat(), "attempt": 1})
+        self.assertIsNone(row["attempt_id"])
+
+    async def test_5b_reconcile_after_cold_start_uses_confirmed_snapshot_not_latest(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        confirmed = await self.stage5b_prepared(41, 42)
+        job_id = f"weekly_digest:{B_KEY}"
+        job_before = await self.owner.fetchrow("SELECT * FROM lmu_job WHERE job_id=$1", job_id)
+        self.assertEqual(job_before["run_at"], B_TUE + timedelta(hours=10, minutes=30))
+        self.assertEqual(await self.owner.fetchval(
+            "SELECT state FROM lmu_job WHERE job_id=$1", f"weekly_cycle:{B_KEY}"), "completed")
+        await self.owner.execute("DELETE FROM lmu_job WHERE job_id=$1", job_id)
+        newer = make_result(start=self.clock, finish=self.clock, title="Unconfirmed new release")
+        await bot.publish_schedule(newer)
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(bot, "WEEK_CONTROL_PATH", Path(directory) / "absent.json"), \
+                patch.object(bot, "_blocked_control_weeks", {B_KEY}), \
+                patch.object(bot, "scheduler") as scheduler, \
+                patch.object(bot, "fetch_racecontrol_events", new=AsyncMock()) as fetch, \
+                patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot.reconcile()
+            self.assertEqual(bot.load_events()[0]["title"], "Unconfirmed new release")
+            wake = scheduler.add_job.call_args
+            await wake.args[0](*wake.kwargs["args"])
+        fetch.assert_not_awaited()
+        self.assertEqual([call.args[0] for call in outbound.await_args_list], [41, 42])
+        self.assertTrue(all(confirmed.snapshot[0]["title"] in call.args[1] for call in outbound.await_args_list))
+
+    async def test_5b_digest_does_not_abandon_a_job_woken_before_1030(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(41)
+        await self.owner.execute(
+            "UPDATE lmu_job SET run_at=clock_timestamp() WHERE kind='weekly_digest'")
+        with patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot.weekly_digest(key=B_KEY)
+            outbound.assert_not_awaited()
+            self.assertEqual(await self.owner.fetchval(
+                "SELECT state FROM lmu_job WHERE kind='weekly_digest'"), "planned")
+            self.clock = B_TUE + timedelta(hours=10, minutes=30)
+            await bot.weekly_digest(key=B_KEY)
+            outbound.assert_awaited_once()
+
+    async def test_5b_stop_after_telegram_success_db_error_and_resume_only_remainder(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(41, 42, 43)
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        failure = asyncpg.ConnectionDoesNotExistError()
+        with patch.object(bot, "finish_recipient", side_effect=failure), \
+                patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            with self.assertRaises(asyncpg.ConnectionDoesNotExistError):
+                await bot.weekly_digest(key=B_KEY)
+            outbound.assert_awaited_once()
+        self.assertEqual(await self.owner.fetchval(
+            "SELECT status FROM lmu_week_recipient WHERE chat_id=41"), "sending")
+        await self.owner.execute(
+            "UPDATE lmu_job SET lease_until=NOW()-interval '1 second' WHERE state='running'; "
+            "UPDATE lmu_week_recipient SET lease_until=NOW()-interval '1 second' WHERE status='sending';"
+        )
+        await bot.expire_stale_claims()
+        with patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot.weekly_digest(key=B_KEY)
+        self.assertEqual([c.args[0] for c in outbound.await_args_list], [42, 43])
+        self.assertEqual(await self.owner.fetchval("SELECT status FROM lmu_week_recipient WHERE chat_id=41"),
+                         "uncertain")
+        self.assertIsNotNone((await bot.get_week_row(B_KEY))["send_completed_at"])
+
+    async def test_5b_system_error_count_is_durable_and_stops_before_rest_of_audience(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(*range(1, 14))
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        failures = 0
+
+        async def fail_then_exit(chat_id, text):
+            nonlocal failures
+            failures += 1
+            if failures == 5:
+                raise asyncio.CancelledError()
+            raise asyncio.TimeoutError()
+
+        with patch.object(bot.bot, "send_message", side_effect=fail_then_exit):
+            with self.assertRaises(asyncio.CancelledError):
+                await bot.weekly_digest(key=B_KEY)
+        self.assertEqual((await bot.get_week_row(B_KEY))["system_failures"], 4)
+        await self.owner.execute(
+            "UPDATE lmu_job SET lease_until=NOW()-interval '1 second' WHERE state='running'; "
+            "UPDATE lmu_week_recipient SET lease_until=NOW()-interval '1 second' WHERE status='sending';"
+        )
+        await bot.expire_stale_claims()
+        with patch.object(bot.bot, "send_message", side_effect=asyncio.TimeoutError) as outbound:
+            await bot.weekly_digest(key=B_KEY)
+            self.assertEqual([c.args[0] for c in outbound.await_args_list], [6, 7, 8, 9, 10, 11])
+        self.assertEqual((await bot.get_week_row(B_KEY))["system_failures"], 10)
+        self.assertEqual(await self.owner.fetchval(
+            "SELECT count(*) FROM lmu_week_recipient WHERE status='pending'"), 2)
+
+    async def test_5b_chat_refusal_does_not_reset_system_error_streak(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(*range(1, 13))
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        forbidden = bot.TelegramForbiddenError(method=None, message="local test")
+        outcomes = [asyncio.TimeoutError()] * 9 + [forbidden, asyncio.TimeoutError(), None]
+        with patch.object(bot.bot, "send_message", side_effect=outcomes) as outbound:
+            await bot.weekly_digest(key=B_KEY)
+        self.assertEqual([call.args[0] for call in outbound.await_args_list], list(range(1, 12)))
+        self.assertEqual((await bot.get_week_row(B_KEY))["system_failures"], 10)
+        rows = await self.owner.fetch("SELECT chat_id,status FROM lmu_week_recipient WHERE chat_id >= 10 "
+                                      "ORDER BY chat_id")
+        self.assertEqual([(r["chat_id"], r["status"]) for r in rows],
+                         [(10, "skipped"), (11, "uncertain"), (12, "pending")])
+
+    async def test_5b_last_expired_recipient_closes_week_and_cannot_resume(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(41)
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        with patch.object(bot.bot, "send_message", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await bot.weekly_digest(key=B_KEY)
+        await self.owner.execute(
+            "UPDATE lmu_week_recipient SET lease_until=NOW()-interval '1 second';"
+        )
+        await bot.expire_stale_claims()
+        completed = (await bot.get_week_row(B_KEY))["send_completed_at"]
+        self.assertIsNotNone(completed)
+        await bot.expire_stale_claims()
+        self.assertEqual((await bot.get_week_row(B_KEY))["send_completed_at"], completed)
+        self.clock = B_TUE + timedelta(hours=17)
+        self.assertIsNone(await bot._manual_offer(B_KEY))
+
+    async def test_5b_retry_after_pauses_all_weekly_delivery(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(41, 42)
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        throttled = bot.TelegramRetryAfter(method=None, message="local test", retry_after=1800)
+        with patch.object(bot.bot, "send_message", side_effect=throttled) as outbound:
+            await bot.weekly_digest(key=B_KEY)
+            self.clock += timedelta(minutes=29)
+            await bot.weekly_digest(key=B_KEY)
+            outbound.assert_awaited_once()
+        job = await self.owner.fetchrow("SELECT state,run_at FROM lmu_job WHERE kind='weekly_digest'")
+        self.assertEqual(job["state"], "planned")
+        self.assertEqual(job["run_at"], self.clock + timedelta(minutes=1))
+        self.clock += timedelta(minutes=1)
+        with patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot.weekly_digest(key=B_KEY)
+        self.assertEqual([c.args[0] for c in outbound.await_args_list], [41, 42])
+
+    async def test_5b_heartbeat_keeps_job_and_recipient_while_telegram_is_waiting(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(41)
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+
+        async def slow_send(*args):
+            before = await self.owner.fetchval("SELECT lease_until FROM lmu_week_recipient WHERE chat_id=41")
+
+            async def renewed():
+                while await self.owner.fetchval(
+                    "SELECT lease_until FROM lmu_week_recipient WHERE chat_id=41"
+                ) <= before:
+                    await asyncio.sleep(0.01)
+            await asyncio.wait_for(renewed(), 2)
+            self.assertGreater(await self.owner.fetchval(
+                "SELECT lease_until FROM lmu_job WHERE kind='weekly_digest'"), before)
+            await bot.weekly_digest(key=B_KEY)
+
+        with patch.object(bot, "HEARTBEAT_SECONDS", 0.01), \
+                patch.object(bot.bot, "send_message", side_effect=slow_send) as outbound:
+            await bot.weekly_digest(key=B_KEY)
+        outbound.assert_awaited_once()
+        self.assertEqual(await self.owner.fetchval("SELECT status FROM lmu_week_recipient"), "sent")
+
+    async def test_5b_no_weekly_telegram_call_after_recipient_or_job_lease_expires(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        for claim_table in ("lmu_week_recipient", "lmu_job"):
+            with self.subTest(claim_table=claim_table):
+                await self.owner.execute("TRUNCATE subscribers,lmu_week_state,lmu_control_capture CASCADE")
+                self.clock = B_TUE + timedelta(hours=10, minutes=27)
+                await self.stage5b_prepared(41)
+                self.clock = B_TUE + timedelta(hours=10, minutes=31)
+                claim = bot.claim_recipient
+
+                async def expire_before_send(*args, **kwargs):
+                    reserved = await claim(*args, **kwargs)
+                    self.assertTrue(reserved)
+                    await self.owner.execute(
+                        f"UPDATE {claim_table} SET lease_until=clock_timestamp()-interval '1 second' "
+                        "WHERE lease_until IS NOT NULL")
+                    return reserved
+
+                with patch.object(bot, "claim_recipient", side_effect=expire_before_send), \
+                        patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+                    await bot.weekly_digest(key=B_KEY)
+                outbound.assert_not_awaited()
+
+    async def test_5b_preparation_keeps_claim_while_racecontrol_is_waiting(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_control()
+        release = make_result(start=self.clock, finish=self.clock, title="Slow weekly download")
+        job_id = f"weekly_cycle:{B_KEY}"
+
+        async def slow_download(*, before_request):
+            await before_request()
+            before = await self.owner.fetchval("SELECT lease_until FROM lmu_job WHERE job_id=$1", job_id)
+
+            async def renewed():
+                while await self.owner.fetchval("SELECT lease_until FROM lmu_job WHERE job_id=$1",
+                                                job_id) <= before:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(renewed(), 2)
+            second, _ = await bot.claim_job(job_id, "weekly_cycle", B_KEY, self.clock)
+            self.assertFalse(second)
+            return bot.ParseResult(list(release.snapshot), {})
+
+        with patch.object(bot, "HEARTBEAT_SECONDS", 0.01), \
+                patch.object(bot, "fetch_racecontrol_events", side_effect=slow_download) as fetch:
+            await bot.weekly_cycle()
+        fetch.assert_awaited_once()
+        self.assertEqual((await bot.result_from_db(B_KEY)).snapshot, release.snapshot)
+        self.assertEqual(await self.owner.fetchval("SELECT state FROM lmu_job WHERE job_id=$1", job_id),
+                         "completed")
+
+    async def test_5b_no_racecontrol_request_when_lease_expires_after_capture(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_control()
+        job_id = f"weekly_cycle:{B_KEY}"
+        http = AsyncMock()
+
+        async def expire_on_connect():
+            await self.owner.execute(
+                "UPDATE lmu_job SET lease_until=clock_timestamp()-interval '1 second' WHERE job_id=$1",
+                job_id,
+            )
+            return http
+
+        client = AsyncMock()
+        client.__aenter__.side_effect = expire_on_connect
+        with patch.object(bot.httpx, "AsyncClient", return_value=client):
+            await bot.weekly_cycle()
+        client.__aenter__.assert_awaited_once()
+        http.get.assert_not_awaited()
+        self.assertIsNone(await bot.result_from_db(B_KEY))
+        self.assertEqual((await bot.get_control_capture(bot.control_target_week(self.clock)))["status"],
+                         "failed")
+
+    async def test_5b_actual_manual_start_recovers_missing_week_at_0800(self):
+        self.stage5b_clock(B_TUE + timedelta(days=7, hours=8))
+        await self.stage5b_control(week_row=False)
+        await bot.subscribe(41)
+        await self.open_webhook()
+        keyboard = await bot._admin_digest_keyboard(B_KEY, "ru")
+        action = keyboard.inline_keyboard[0][0].callback_data
+        self.assertTrue(action.startswith("adm:st:"))
+        request_key = f"digest:{action.split(':')[2]}"
+        await self.owner.execute("UPDATE lmu_admin_action SET payload=payload || '{\"snapshot_id\":\"none\"}' "
+                                 "WHERE request_key=$1", request_key)
+        self.assertEqual(await self.post(callback_update(801, action)), 200)
+        self.assertEqual(await self.post(callback_update(802, action)), 200)
+        result = make_result(start=self.clock - timedelta(minutes=1), finish=self.clock, title="Manual release")
+        with patch.object(bot, "update_rc_cache", return_value=result), \
+                patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            self.assertTrue(await bot.process_admin_action())
+            self.assertFalse(await bot.process_admin_action())
+        outbound.assert_awaited_once()
+        self.assertEqual(outbound.await_args.args[0], 41)
+        self.assertIsNotNone((await bot.get_week_row(B_KEY))["send_completed_at"])
+        self.assertEqual((await bot.get_week_row(B_KEY))["control_state"], "valid")
+        self.clock = B_TUE + timedelta(days=7, hours=10)
+        self.assertIsNone(await bot._manual_offer(B_KEY))
+
+    async def test_5b_manual_start_does_not_invent_an_unverifiable_control(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=17))
+        await self.stage5b_control(week_row=False)
+        await self.owner.execute("UPDATE lmu_control_capture SET composition_signature=NULL")
+        self.assertIsNone(await bot._manual_offer(B_KEY))
+        with patch.object(bot, "update_rc_cache", new=AsyncMock()) as update:
+            reply = AsyncMock()
+            await bot._run_manual_digest(bot.WEEKLY_MANUAL_START_AT,
+                                         {"week_key": B_KEY, "snapshot_id": None}, reply)
+        update.assert_not_awaited()
+        reply.assert_awaited_once()
+        self.assertIsNone(await bot.get_week_row(B_KEY))
+
+    async def test_5b_resume_keeps_old_version_and_does_not_expand_cohort(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        original = await self.stage5b_prepared(41, 42)
+        old_id = (await bot.get_week_row(B_KEY))["snapshot_id"]
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        sent = ("sent", None, None)
+        deferred = ("deferred", "retry_after", 20)
+        with patch.object(bot, "send_weekly_message", side_effect=[sent, deferred]):
+            await bot.weekly_digest(key=B_KEY)
+        await bot.subscribe(43)
+        self.clock = B_TUE + timedelta(hours=17)
+        await bot._reconcile_week(B_KEY, B_TUE - timedelta(days=1))
+        self.assertEqual(await bot._manual_offer(B_KEY), (bot.WEEKLY_MANUAL_RESUME_AT, str(old_id)))
+        new = make_result(start=self.clock - timedelta(minutes=1), finish=self.clock,
+                          title=original.snapshot[0]["title"])
+        payload = {"week_key": B_KEY, "snapshot_id": str(old_id)}
+        with patch.object(bot, "update_rc_cache", return_value=new), \
+                patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot._run_manual_digest(bot.WEEKLY_MANUAL_RESUME_AT, payload, AsyncMock())
+        outbound.assert_awaited_once()
+        self.assertEqual(outbound.await_args.args[0], 42)
+        row = await bot.get_week_row(B_KEY)
+        self.assertNotEqual(row["snapshot_id"], old_id)
+        self.assertEqual(bot._json(row["snapshot_history"])[str(old_id)]["events"], list(original.snapshot))
+        recipients = await self.owner.fetch("SELECT chat_id,snapshot_ids FROM lmu_week_recipient ORDER BY chat_id")
+        self.assertEqual([(r["chat_id"], r["snapshot_ids"]) for r in recipients],
+                         [(41, [old_id]), (42, [old_id, row["snapshot_id"]])])
+
+    async def test_5b_empty_week_and_last_unsubscribed_recipient_close(self):
+        for chat_ids in ((), (41,)):
+            with self.subTest(chat_ids=chat_ids):
+                await self.owner.execute("TRUNCATE subscribers,lmu_week_state,lmu_control_capture CASCADE")
+                self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+                await self.stage5b_prepared(*chat_ids)
+                self.clock = B_TUE + timedelta(hours=10, minutes=31)
+                digest_rows = bot._digest_rows
+
+                async def unsubscribe_after_read(key):
+                    rows = await digest_rows(key)
+                    if rows:
+                        await bot.unsubscribe(rows[0][0])
+                    return rows
+
+                with patch.object(bot, "_digest_rows", side_effect=unsubscribe_after_read), \
+                        patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+                    await bot.weekly_digest(key=B_KEY)
+                outbound.assert_not_awaited()
+                self.assertIsNotNone((await bot.get_week_row(B_KEY))["send_completed_at"])
+                self.assertEqual(await self.owner.fetch("SELECT state FROM lmu_job WHERE state='planned'"), [])
+                if chat_ids:
+                    self.assertEqual(await self.owner.fetchval("SELECT status FROM lmu_week_recipient"), "skipped")
+
+    async def test_5b_late_notice_uses_original_week_and_does_not_duplicate(self):
+        self.stage5b_clock(B_TUE + timedelta(days=7, hours=17))
+        await bot.ensure_notification(B_KEY)
+        await self.owner.execute(
+            "INSERT INTO lmu_admin_notification (week_key,kind,state) VALUES ($1,'partial_digest','pending')",
+            B_KEY,
+        )
+        with patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await asyncio.gather(bot.deliver_admin_notifications(), bot.deliver_admin_notifications())
+            await bot.deliver_admin_notifications()
+        outbound.assert_awaited_once()
+        self.assertIn(B_KEY, outbound.await_args.args[1])
+        self.assertIsNone(outbound.await_args.kwargs["reply_markup"])
+        states = await self.owner.fetch("SELECT kind,state FROM lmu_admin_notification ORDER BY kind")
+        self.assertEqual([(r["kind"], r["state"]) for r in states],
+                         [("final_alert", "delivered"), ("partial_digest", "suppressed")])
+
+    async def test_5b_legacy_delivery_evidence_is_not_replayed(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=17))
+        await bot.ensure_notification(B_KEY)
+        await self.owner.execute(
+            "INSERT INTO lmu_admin_notification (week_key,kind,state) VALUES ($1,'partial_digest','uncertain')",
+            B_KEY,
+        )
+        with patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot.deliver_admin_notifications()
+        outbound.assert_not_awaited()
+        self.assertEqual(await self.owner.fetchval(
+            "SELECT state FROM lmu_admin_notification WHERE kind='final_alert'"), "suppressed")
+
+    async def test_5b_notice_429_is_deferred_and_completed_cycle_suppresses_it(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=17))
+        await bot.ensure_notification(B_KEY)
+        throttled = bot.TelegramRetryAfter(method=None, message="local test", retry_after=180)
+        with patch.object(bot.bot, "send_message", side_effect=throttled) as outbound:
+            await bot.deliver_admin_notifications()
+        outbound.assert_awaited_once()
+        row = await self.owner.fetchrow("SELECT state,next_retry_at FROM lmu_admin_notification")
+        self.assertEqual(row["state"], "pending")
+        self.assertEqual(row["next_retry_at"], self.clock + timedelta(seconds=180))
+        await self.owner.execute("UPDATE lmu_week_state SET send_completed_at=NOW()")
+        self.clock += timedelta(minutes=3)
+        with patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot.deliver_admin_notifications()
+        outbound.assert_not_awaited()
+        self.assertEqual(await self.owner.fetchval("SELECT state FROM lmu_admin_notification"), "suppressed")
+
+    async def test_5b_no_admin_notification_when_heartbeat_is_lost_during_final_renewal(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=17))
+        await bot.ensure_notification(B_KEY)
+        lost = asyncio.Event()
+        renew = bot._renew_notification
+
+        @asynccontextmanager
+        async def monitor(_renew):
+            yield lost
+
+        async def renewal(*args):
+            lost.set()
+            return await renew(*args)
+
+        with patch.object(bot, "_keep_lease", side_effect=monitor), \
+                patch.object(bot, "_renew_notification", side_effect=renewal), \
+                patch.object(bot.bot, "send_message", new=AsyncMock()) as outbound:
+            await bot.deliver_admin_notifications()
+        outbound.assert_not_awaited()
+        self.assertEqual(await self.owner.fetchval("SELECT state FROM lmu_admin_notification"), "reserved")
+
+    async def test_5b_cleanup_removes_closed_cycle_and_corresponding_capture(self):
+        self.stage5b_clock(B_TUE + timedelta(hours=10, minutes=27))
+        await self.stage5b_prepared(41)
+        self.clock = B_TUE + timedelta(hours=10, minutes=31)
+        with patch.object(bot.bot, "send_message", new=AsyncMock()):
+            await bot.weekly_digest(key=B_KEY)
+        await self.owner.execute(
+            "UPDATE lmu_week_state SET updated_at=NOW()-interval '91 days'; "
+            "UPDATE lmu_job SET state='planned' WHERE kind='weekly_cycle'; "
+            "INSERT INTO lmu_week_state (week_key,manual_hold,updated_at) "
+            "VALUES ('2025-01-14',TRUE,NOW()-interval '91 days');"
+        )
+        self.clock += timedelta(days=100)
+        await bot._reconcile_week(B_KEY, B_TUE - timedelta(days=1))
+        await bot.retention_cleanup()
+        self.assertIsNone(await bot.get_week_row(B_KEY))
+        self.assertIsNone(await bot.get_control_capture(B_KEY))
+        self.assertIsNotNone(await bot.get_week_row("2025-01-14"))

@@ -95,8 +95,13 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         bot.DB_POOL = self.pool
         migration = (Path(__file__).resolve().parents[1] /
                      "migrations" / "001_stage3.sql").read_text(encoding="utf-8")
+        stage5b = (Path(__file__).resolve().parents[1] /
+                   "migrations" / "003_stage5b.sql").read_text(encoding="utf-8")
         async with self.pool.acquire() as conn:
             await conn.execute(migration)
+            # These original owner-role tests deliberately do not create the Stage 5A login.
+            # The full migration and its GRANT are exercised under the actual login separately.
+            await conn.execute(stage5b.replace("GRANT DELETE ON public.lmu_control_capture TO lmu_bot_app;", ""))
             await conn.execute(
                 "CREATE TABLE IF NOT EXISTS subscribers ("
                 "chat_id BIGINT PRIMARY KEY, daily INTEGER DEFAULT 0, "
@@ -155,7 +160,8 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         attempt = await bot.begin_control_capture(at)
         self.assertTrue(attempt)
         result = make_result(finish=TUE + timedelta(hours=9, minutes=55))
-        ok = await bot.publish_schedule(result, attempt)
+        with patch.object(bot, "_db_now", return_value=result.finished_at):
+            ok = await bot.publish_schedule(result, attempt)
         self.assertTrue(ok)
         async with self.pool.acquire() as conn:
             control = await conn.fetchrow(
@@ -178,7 +184,8 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(second)
         self.assertNotEqual(first, second)
         result = make_result(finish=TUE + timedelta(hours=9, minutes=55))
-        self.assertTrue(await bot.publish_schedule(result, second))
+        with patch.object(bot, "_db_now", return_value=result.finished_at):
+            self.assertTrue(await bot.publish_schedule(result, second))
         async with self.pool.acquire() as conn:
             capture = await conn.fetchrow(
                 "SELECT status, attempt_id FROM lmu_control_capture WHERE week_key=$1",
@@ -194,7 +201,8 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 "UPDATE lmu_control_capture SET status='failed' WHERE week_key=$1", WEEK_KEY)
         result = make_result(finish=TUE + timedelta(hours=9, minutes=55))
-        ok = await bot.publish_schedule(result, attempt)
+        with patch.object(bot, "_db_now", return_value=result.finished_at):
+            ok = await bot.publish_schedule(result, attempt)
         self.assertFalse(ok)
         async with self.pool.acquire() as conn:
             schedule_count = await conn.fetchval(
@@ -209,7 +217,8 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         attempt = await bot.begin_control_capture(at)
         self.assertTrue(attempt)
         result = make_result(start=at, finish=at + timedelta(minutes=5))
-        self.assertTrue(await bot.publish_schedule(result, attempt))
+        with patch.object(bot, "_db_now", return_value=result.finished_at):
+            self.assertTrue(await bot.publish_schedule(result, attempt))
         async with self.pool.acquire() as conn:
             old = await conn.fetchval(
                 "SELECT control_state FROM lmu_week_state WHERE week_key=$1", WEEK_KEY)
@@ -259,7 +268,7 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO lmu_week_state(week_key, confirmed_at, send_started_at) "
-                "VALUES ($1, NOW(), NULL)", WEEK_KEY)
+                "VALUES ($1, NOW(), NOW())", WEEK_KEY)
             await conn.execute(
                 "INSERT INTO subscribers(chat_id, daily) VALUES (42, 1) ON CONFLICT DO NOTHING")
             await conn.execute(
@@ -381,18 +390,18 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([first, second].count(True), 1)
     async def test_notification_uncertain_on_lease_expiry(self):
-        await bot.ensure_notification(WEEK_KEY, "cycle_start_failed")
-        claimed, attempt = await bot.claim_notification(WEEK_KEY, "cycle_start_failed")
+        await bot.ensure_notification(WEEK_KEY)
+        claimed, attempt = await bot.claim_notification(WEEK_KEY, "final_alert")
         self.assertTrue(claimed)
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE lmu_admin_notification SET lease_until=NOW() - INTERVAL '1 minute' "
-                "WHERE week_key=$1 AND kind='cycle_start_failed'", WEEK_KEY)
+                "WHERE week_key=$1 AND kind='final_alert'", WEEK_KEY)
         await bot.expire_stale_claims()
         async with self.pool.acquire() as conn:
             state = await conn.fetchval(
                 "SELECT state FROM lmu_admin_notification "
-                "WHERE week_key=$1 AND kind='cycle_start_failed'", WEEK_KEY)
+                "WHERE week_key=$1 AND kind='final_alert'", WEEK_KEY)
         self.assertEqual(state, "uncertain")
 
     async def test_separate_app_role_is_respectful_of_rls(self):
@@ -454,24 +463,29 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute("DROP POLICY IF EXISTS lmu_week_state_app_policy ON lmu_week_state")
 
     async def test_retention_keeps_active_cycles(self):
+        old_key, active_key = "2024-01-02", "2024-01-09"
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "INSERT INTO lmu_week_state(week_key, send_completed_at, updated_at) "
-                "VALUES ($1, NOW(), NOW() - INTERVAL '120 days')", WEEK_KEY)
+                "VALUES ($1, NOW(), NOW() - INTERVAL '120 days')", old_key)
             await conn.execute(
                 "INSERT INTO lmu_week_state(week_key, send_started_at, updated_at) "
-                "VALUES ($1, NOW(), NOW() - INTERVAL '120 days')", NEXT_KEY)
+                "VALUES ($1, NOW(), NOW() - INTERVAL '120 days')", active_key)
+            await conn.execute(
+                "INSERT INTO lmu_week_recipient (week_key, chat_id, status) VALUES ($1, 42, 'pending')",
+                active_key,
+            )
         await bot.retention_cleanup()
         async with self.pool.acquire() as conn:
             rows = await conn.fetch("SELECT week_key FROM lmu_week_state ORDER BY week_key")
-        self.assertEqual([r["week_key"] for r in rows], [NEXT_KEY])
+        self.assertEqual([r["week_key"] for r in rows], [active_key])
 
     async def test_missing_week_state_is_recovered_by_notification(self):
-        await bot.ensure_notification(WEEK_KEY, "cycle_start_failed")
+        await bot.ensure_notification(WEEK_KEY)
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT state FROM lmu_admin_notification "
-                "WHERE week_key=$1 AND kind='cycle_start_failed'", WEEK_KEY)
+                "WHERE week_key=$1 AND kind='final_alert'", WEEK_KEY)
         self.assertEqual(row["state"], "pending")
 
 

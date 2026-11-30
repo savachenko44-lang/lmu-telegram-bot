@@ -11,6 +11,7 @@ import tempfile
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
 from enum import Enum
@@ -98,6 +99,8 @@ RECIPIENT_RETRY_MINUTES = (1, 5, 15)
 JOB_LEASE_MINUTES = 3
 RECIPIENT_LEASE_MINUTES = 2
 ADMIN_NOTIFY_LEASE_MINUTES = 2
+HEARTBEAT_SECONDS = 30
+SYSTEM_FAILURE_LIMIT = 10
 CONFIRM_TOKEN_TTL_SECONDS = 300
 REAL_GET_RUNNING_LOOP = asyncio.get_running_loop
 REAL_WAIT_FOR = asyncio.wait_for
@@ -351,12 +354,12 @@ def parse_duration_minutes(dur):
 
 
 _db_schedule_events = None
+_db_schedule_loaded_at = None
 
 
 def load_events():
-    global _db_schedule_events
-    if _db_schedule_events:
-        return _db_schedule_events
+    if DB_POOL is not None:
+        return _db_schedule_events or []
     if RC_CACHE_PATH.exists():
         try:
             with open(RC_CACHE_PATH, encoding="utf-8") as f:
@@ -675,19 +678,37 @@ def capture_allowed(at, target_key):
 
 
 def auto_send_window(at):
-    tue = racing_week_start(at)
+    tue = _week_start(at)
     return (tue + timedelta(hours=WEEKLY_PREPARE_HOUR, minutes=WEEKLY_DIGEST_MINUTE),
             tue + timedelta(hours=16, minutes=25))
 
 
 def manual_send_window(at):
-    tue = racing_week_start(at)
+    tue = _week_start(manual_cycle_key(at) if not isinstance(at, str) else at)
     return (tue + timedelta(hours=16, minutes=25),
             tue + timedelta(days=7, hours=WEEK_CONTROL_HOUR))
 
 
 def in_window(at, window):
     return window[0] <= at < window[1]
+
+
+def _week_start(at):
+    if isinstance(at, str):
+        return datetime.fromisoformat(at + "T00:00:00+00:00")
+    return racing_week_start(at)
+
+
+async def _db_now(conn):
+    return await conn.fetchval("SELECT clock_timestamp()")
+
+
+async def _lock_week(conn, key):
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", key)
+
+
+def _json(value):
+    return json.loads(value) if isinstance(value, str) else value
 
 
 async def _ensure_week_row(conn, week_key):
@@ -697,7 +718,7 @@ async def _ensure_week_row(conn, week_key):
     )
 
 
-async def begin_control_capture(at):
+async def begin_control_capture(at, *, job=None):
     """Персистентная отметка до сетевой загрузки. Возвращает attempt_id или None."""
     if DB_POOL is None:
         return None
@@ -708,7 +729,13 @@ async def begin_control_capture(at):
     try:
         async with DB_POOL.acquire() as conn:
             async with conn.transaction():
-                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", "capture:" + target)
+                keys = {target}
+                if job and job[2]:
+                    keys.add(job[2])
+                for key in sorted(keys):
+                    await _lock_week(conn, key)
+                if job and not await _owns_job(conn, *job[:2]):
+                    return None
                 await _ensure_week_row(conn, target)
                 await conn.execute(
                 """
@@ -718,7 +745,7 @@ async def begin_control_capture(at):
                 ON CONFLICT (week_key) DO UPDATE SET
                     started_at=EXCLUDED.started_at, status='in_progress',
                     attempt_id=EXCLUDED.attempt_id, owner_id=EXCLUDED.owner_id,
-                    completed_at=NULL
+                     completed_at=NULL, composition_signature=NULL
                 """,
                 target, at, attempt_id, OWNER_ID,
             )
@@ -728,20 +755,24 @@ async def begin_control_capture(at):
         return None
 
 
-async def publish_schedule(result, capture_attempt_id=None):
+async def publish_schedule(result, capture_attempt_id=None, *, job=None):
     """Атомарно публикует расписание, control и переход capture в committed."""
     if DB_POOL is None:
         return False
     snapshot_id = str(uuid.uuid4())
-    current_key = racing_week_start(result.finished_at).date().isoformat()
-    target_key = control_target_week(result.finished_at)
-    can_capture = capture_allowed(result.finished_at, target_key)
+    current_key = week_key(result.finished_at)
+    target_key = control_target_week(result.started_at)
     try:
         async with DB_POOL.acquire() as conn:
             async with conn.transaction():
+                keys = {current_key, target_key}
+                if job and job[2]:
+                    keys.add(job[2])
+                for key in sorted(keys):
+                    await _lock_week(conn, key)
+                if job and not await _owns_job(conn, *job[:2]):
+                    raise RuntimeError("job_lost")
                 await _ensure_week_row(conn, current_key)
-                if target_key != current_key:
-                    await _ensure_week_row(conn, target_key)
                 status = await conn.execute(
                     """
                     INSERT INTO lmu_schedule_state
@@ -764,84 +795,92 @@ async def publish_schedule(result, capture_attempt_id=None):
                 # Обычная публикация не перезаписывает метаданные подтверждённого снимка.
                 if _rowcount(status) == 0 and "OK" not in str(status).upper():
                     raise RuntimeError("publish_aborted")
-                if can_capture:
+                if job and not await _owns_job(conn, *job[:2]):
+                    raise RuntimeError("job_lost")
+                if capture_attempt_id is not None:
+                    await conn.fetchval(
+                        "SELECT 1 FROM lmu_week_state WHERE week_key=$1 FOR UPDATE", target_key,
+                    )
+                    await conn.fetchval(
+                        "SELECT 1 FROM lmu_control_capture WHERE week_key=$1 FOR UPDATE", target_key,
+                    )
+                    stored = await _db_now(conn)
+                    if job and not await _owns_job(conn, *job[:2]):
+                        raise RuntimeError("job_lost")
+                    if not capture_allowed(stored, target_key):
+                        await _fail_capture(conn, target_key, capture_attempt_id)
+                        return True
                     control_status = await conn.execute(
                         """
                         UPDATE lmu_week_state SET
                             control_signature=$2, control_captured_at=$3,
                             control_state='valid', control_error_at=NULL, updated_at=NOW()
                         WHERE week_key=$1
-                          AND ($4::uuid IS NULL OR EXISTS (
+                          AND EXISTS (
                               SELECT 1 FROM lmu_control_capture c
                               WHERE c.week_key=$1 AND c.attempt_id=$4
-                                AND c.status='in_progress'))
+                                AND c.status='in_progress')
                         """,
-                        target_key, result.composition_signature, result.finished_at,
+                        target_key, result.composition_signature, stored,
                         capture_attempt_id,
                     )
                     # Stale/unauthorized worker must not publish control.
                     if capture_attempt_id and _rowcount(control_status) == 0 and "OK" not in str(control_status).upper():
                         raise RuntimeError("publish_aborted")
-                    if capture_attempt_id:
-                        capture_status = await conn.execute(
-                            """
-                            UPDATE lmu_control_capture
-                               SET status='committed', completed_at=clock_timestamp()
-                             WHERE week_key=$1 AND attempt_id=$2 AND status='in_progress'
-                            """,
-                            target_key, capture_attempt_id,
-                        )
-                        if _rowcount(capture_status) == 0 and "OK" not in str(capture_status).upper():
-                            raise RuntimeError("publish_aborted")
+                    capture_status = await conn.execute(
+                        """
+                        UPDATE lmu_control_capture
+                           SET status='committed', completed_at=$3, composition_signature=$4
+                         WHERE week_key=$1 AND attempt_id=$2 AND status='in_progress'
+                        """,
+                        target_key, capture_attempt_id, stored, result.composition_signature,
+                    )
+                    if _rowcount(capture_status) == 0:
+                        raise RuntimeError("publish_aborted")
         return True
     except Exception as exc:
         logger.error("schedule publish failed: %s", _safe_error(exc))
         if capture_attempt_id:
             try:
                 async with DB_POOL.acquire() as conn:
-                    await conn.execute(
-                        "UPDATE lmu_control_capture SET status='failed', completed_at=NOW() "
-                        "WHERE attempt_id=$1 AND status='in_progress'",
-                        capture_attempt_id,
-                    )
+                    await _fail_capture(conn, target_key, capture_attempt_id)
             except Exception:
                 pass
         return False
 
 
-async def confirm_week_snapshot(result, week_key=None):
-    """Подтверждённый снимок недели фиксируется отдельно от обычной публикации."""
-    if DB_POOL is None:
-        return False
-    key = week_key or racing_week_start(result.finished_at).date().isoformat()
-    snapshot_id = str(uuid.uuid4())
-    try:
-        async with DB_POOL.acquire() as conn:
-            async with conn.transaction():
-                await _ensure_week_row(conn, key)
-                status = await conn.execute(
-                    """
-                    UPDATE lmu_week_state SET
-                        snapshot_id=$2, confirmed_snapshot=$3::jsonb,
-                        snapshot_hash=$4, composition_signature=$5,
-                        times_signature=$6, confirmed_at=$7,
-                        load_started_at=$8, load_finished_at=$9, updated_at=NOW()
-                    WHERE week_key=$1 AND confirmed_at IS NULL AND manual_hold=FALSE
-                      AND EXISTS (SELECT 1 FROM lmu_control_capture c
-                                  WHERE c.week_key=$1 AND c.status='committed')
-                    """,
-                    key, snapshot_id,
-                    json.dumps(result.snapshot, ensure_ascii=False),
-                    _canonical(result.snapshot), result.composition_signature,
-                    result.times_signature, datetime.now(timezone.utc),
-                    result.started_at, result.finished_at,
-                )
-                if _rowcount(status) == 0 and "OK" not in str(status).upper():
-                    return False
-        return True
-    except Exception as exc:
-        logger.error("week snapshot confirmation failed: %s", _safe_error(exc))
-        return False
+async def _fail_capture(conn, key, attempt_id):
+    await conn.execute(
+        "UPDATE lmu_control_capture SET status='failed', completed_at=clock_timestamp() "
+        "WHERE week_key=$1 AND attempt_id=$2 AND status='in_progress'",
+        key, attempt_id,
+    )
+
+
+async def confirm_week_snapshot(conn, result, key, *, replace=False):
+    """Store a version under the caller's week lock, retaining prior contents."""
+    snapshot = result.snapshot
+    return await conn.fetchval(
+        """
+        UPDATE lmu_week_state SET
+            snapshot_history=CASE WHEN snapshot_id IS NULL THEN snapshot_history
+                ELSE snapshot_history || jsonb_build_object(snapshot_id::text, jsonb_build_object(
+                    'events', confirmed_snapshot, 'hash', snapshot_hash,
+                    'composition_signature', composition_signature, 'times_signature', times_signature,
+                    'load_started_at', load_started_at, 'load_finished_at', load_finished_at,
+                    'confirmed_at', confirmed_at)) END,
+            snapshot_id=$2, confirmed_snapshot=$3::jsonb,
+            snapshot_hash=$4, composition_signature=$5, times_signature=$6,
+            confirmed_at=clock_timestamp(), load_started_at=$7, load_finished_at=$8, updated_at=NOW()
+        WHERE week_key=$1 AND (confirmed_at IS NULL OR $9)
+          AND manual_hold=FALSE AND send_completed_at IS NULL
+          AND EXISTS (SELECT 1 FROM lmu_control_capture c
+                      WHERE c.week_key=$1 AND c.status='committed')
+        RETURNING snapshot_id
+        """,
+        key, uuid.uuid4(), json.dumps(snapshot, ensure_ascii=False), _canonical(snapshot),
+        result.composition_signature, result.times_signature, result.started_at, result.finished_at, replace,
+    )
 
 
 async def get_week_row(week_key):
@@ -858,78 +897,129 @@ async def get_control_capture(week_key):
         return await conn.fetchrow("SELECT * FROM lmu_control_capture WHERE week_key=$1", week_key)
 
 
-async def db_week_confirmed(result, now, manual=False):
+async def _trusted_control(conn, key, row):
+    capture = await conn.fetchrow("SELECT * FROM lmu_control_capture WHERE week_key=$1", key)
+    if (not capture or capture["status"] != "committed" or not capture["completed_at"]
+            or not capture_allowed(capture["completed_at"], key)
+            or not capture_allowed(capture["started_at"], key)
+            or capture["started_at"] > capture["completed_at"]):
+        return None
+    signature = capture["composition_signature"]
+    captured_at = capture["completed_at"]
+    if row and row["control_state"] == "valid":
+        if signature and signature != row["control_signature"]:
+            return None
+        signature = row["control_signature"]
+        captured_at = row["control_captured_at"]
+    elif row and row["control_state"] == "error":
+        return None
+    if not _valid_signature(signature) or not captured_at or not capture_allowed(captured_at, key):
+        return None
+    return {"week_key": key, "composition_signature": signature, "captured_at": captured_at.isoformat()}
+
+
+async def db_week_confirmed(result, now, manual=False, *, key=None, persisted=False):
     """Production gate: доверяет только закоммиченной control в БД."""
     if DB_POOL is None:
         return verify_week_confirmation(result, now, manual=manual)
-    key = manual_cycle_key(now) if manual else racing_week_start(now).date().isoformat()
-    row = await get_week_row(key)
-    if row is None or row["manual_hold"] or row["control_state"] != "valid":
-        return False
-    capture = await get_control_capture(key)
-    if capture is None or capture["status"] != "committed":
-        return False
-    control = {
-        "week_key": row["week_key"],
-        "composition_signature": row["control_signature"],
-        "captured_at": row["control_captured_at"].isoformat() if row["control_captured_at"] else None,
-    }
-    return verify_week_confirmation(result, now, control=control, manual=manual)
-
-
-async def reschedule_job(job_id, run_at, kind="weekly_retry", week_key=None):
-    """Повторная попытка: job_id остаётся стабильным, состояние planned."""
-    if DB_POOL is None:
-        return
+    key = key or (manual_cycle_key(now) if manual else week_key(now))
     async with DB_POOL.acquire() as conn:
-        await conn.execute(
-            """
-            INSERT INTO lmu_job (job_id, week_key, kind, run_at, state, attempt_id)
-            VALUES ($1, $2, $3, $4, 'planned', $5)
-            ON CONFLICT (job_id) DO UPDATE SET
-                state='planned', run_at=EXCLUDED.run_at,
-                attempt_id=EXCLUDED.attempt_id, updated_at=NOW()
-            WHERE lmu_job.state IN ('planned','expired','completed')
-            """,
-            job_id, week_key, kind, run_at, str(uuid.uuid4()),
-        )
+        async with conn.transaction():
+            await _lock_week(conn, key)
+            row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key=$1", key)
+            return await _check_week(conn, key, row, result, now, manual=manual, persisted=persisted)
+
+
+async def _check_week(conn, key, row, result, now, *, manual=False, persisted=False):
+    if row and (row["manual_hold"] or row["send_completed_at"]):
+        return False
+    control = await _trusted_control(conn, key, row)
+    return control is not None and verify_week_confirmation(
+        result, now, control=control, manual=manual, key=key, persisted=persisted,
+    )
+
+
+async def _insert_job(conn, job_id, kind, key, run_at, payload=None):
+    return await conn.execute(
+        """
+        INSERT INTO lmu_job (job_id, week_key, kind, run_at, payload)
+        VALUES ($1, $2, $3, $4, $5::jsonb) ON CONFLICT (job_id) DO NOTHING
+        """,
+        job_id, key, kind, run_at, json.dumps(payload) if payload is not None else None,
+    )
+
+
+async def _transition_job(conn, job_id, attempt_id, state, run_at=None, payload=None):
+    status = await conn.execute(
+        """
+        UPDATE lmu_job SET state=$3, run_at=COALESCE($4, run_at), lease_until=NULL,
+               payload=COALESCE($5::jsonb, payload), attempt_id=NULL, owner_id=NULL, updated_at=NOW()
+         WHERE job_id=$1 AND attempt_id=$2 AND state='running'
+           AND lease_until > clock_timestamp()
+        """,
+        job_id, attempt_id, state, run_at, json.dumps(payload) if payload is not None else None,
+    )
+    return _rowcount(status) == 1
+
+
+async def reschedule_job(job_id, run_at, *, attempt_id, payload=None):
+    if DB_POOL is None:
+        return False
+    async with DB_POOL.acquire() as conn:
+        return await _transition_job(conn, job_id, attempt_id, "planned", run_at, payload)
 
 
 async def restore_schedule_from_db():
     """PostgreSQL — авторитетный источник; локальный файл только производный кэш."""
-    global _db_schedule_events
     if DB_POOL is None:
         return False
     try:
         async with DB_POOL.acquire() as conn:
-            row = await conn.fetchrow("SELECT events FROM lmu_schedule_state WHERE id=1")
+            row = await conn.fetchrow("SELECT * FROM lmu_schedule_state WHERE id=1")
         if not row or not row["events"]:
             return False
-        events = row["events"] if isinstance(row["events"], list) else json.loads(row["events"])
-        ok, _ = _validate_events(events, datetime.now(timezone.utc))
-        if not ok:
+        events = _json(row["events"])
+        ok, _ = _validate_events(events)
+        if (not ok or row["source"] != "racecontrol"
+                or compute_signatures(events) != (row["composition_signature"], row["times_signature"])):
             return False
-        _db_schedule_events = copy.deepcopy(events)
-        try:
-            _write_cache_atomic(_db_schedule_events)
-        except Exception as exc:
-            logger.warning("local cache refresh after DB restore failed: %s", _safe_error(exc))
+        _cache_committed_schedule(events, row["load_finished_at"])
         return True
     except Exception as exc:
         logger.warning("schedule restore from DB failed: %s", _safe_error(exc))
         return False
 
 
+def _cache_committed_schedule(events, loaded_at):
+    global _db_schedule_events, _db_schedule_loaded_at
+    if _db_schedule_loaded_at is not None and loaded_at < _db_schedule_loaded_at:
+        return
+    if loaded_at == _db_schedule_loaded_at and events == _db_schedule_events:
+        return
+    _db_schedule_events = copy.deepcopy(list(events))
+    _db_schedule_loaded_at = loaded_at
+    try:
+        _write_cache_atomic(_db_schedule_events)
+    except ScheduleWriteError as exc:
+        logger.warning("local cache refresh after DB commit failed: %s", _safe_error(exc))
+
+
 async def result_from_db(week_key):
     """Восстановление подтверждённого снимка после перезапуска."""
     if DB_POOL is None:
         return None
-    row = await get_week_row(week_key)
-    if not row or not row["confirmed_snapshot"]:
+    return _result_from_week(await get_week_row(week_key))
+
+
+def _result_from_week(row):
+    if not row or not row["snapshot_id"] or not row["confirmed_at"] or not row["confirmed_snapshot"]:
         return None
-    events = row["confirmed_snapshot"] if isinstance(row["confirmed_snapshot"], list) else json.loads(row["confirmed_snapshot"])
-    started = row["load_started_at"] or datetime.now(timezone.utc)
-    finished = row["load_finished_at"] or started
+    events = _json(row["confirmed_snapshot"])
+    started, finished = row["load_started_at"], row["load_finished_at"]
+    if (not started or not finished or not _validate_events(events)[0]
+            or _canonical(events) != row["snapshot_hash"]
+            or compute_signatures(events) != (row["composition_signature"], row["times_signature"])):
+        return None
     return UpdateResult(
         reason="reconcile", outcome=UpdateOutcome.SUCCESS.value, count=len(events),
         started_at=started, finished_at=finished, _snapshot=tuple(events),
@@ -939,15 +1029,18 @@ async def result_from_db(week_key):
     )
 
 
-async def claim_job(job_id, kind, week_key, run_at):
+async def claim_job(job_id, kind, week_key, run_at, *, daily_date=None):
     """Атомарный захват задачи без гонки SELECT -> INSERT."""
     if DB_POOL is None:
         return True, str(uuid.uuid4())
     attempt = str(uuid.uuid4())
     async with DB_POOL.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", week_key)
-            await _ensure_week_row(conn, week_key)
+            await _lock_week(conn, week_key or job_id)
+            if week_key is not None:
+                await _ensure_week_row(conn, week_key)
+            if daily_date is None:
+                await _insert_job(conn, job_id, kind, week_key, run_at)
             row = await conn.fetchrow(
             """
             WITH active AS (
@@ -956,33 +1049,35 @@ async def claim_job(job_id, kind, week_key, run_at):
                    AND state='running' AND lease_until > clock_timestamp()
                 LIMIT 1
             )
-            INSERT INTO lmu_job
-                (job_id, week_key, kind, run_at, state, attempt_id, owner_id, lease_until)
-            SELECT $2, $1, $3, $4, 'running', $5, $6,
-                   clock_timestamp() + INTERVAL '3 minutes'
-             WHERE ($3 NOT IN ('weekly_digest','digest_resume') OR NOT EXISTS (SELECT 1 FROM active))
-            ON CONFLICT (job_id) DO UPDATE SET
-                state='running', attempt_id=EXCLUDED.attempt_id,
-                owner_id=EXCLUDED.owner_id, lease_until=EXCLUDED.lease_until,
-                run_at=EXCLUDED.run_at, updated_at=NOW()
-            WHERE lmu_job.state IN ('planned','expired')
-              AND (lmu_job.lease_until IS NULL OR lmu_job.lease_until < clock_timestamp())
+            UPDATE lmu_job SET state='running', attempt_id=$4,
+                   owner_id=$5, lease_until=clock_timestamp() + INTERVAL '3 minutes',
+                   updated_at=NOW()
+            WHERE job_id=$2 AND kind=$3 AND state IN ('planned','expired')
+              AND ($6::text IS NULL OR payload->>'date'=$6)
+              AND run_at <= clock_timestamp()
+              AND (lease_until IS NULL OR lease_until <= clock_timestamp())
               AND ($3 NOT IN ('weekly_digest','digest_resume') OR NOT EXISTS (SELECT 1 FROM active))
             RETURNING attempt_id
             """,
-            week_key, job_id, kind, run_at, attempt, OWNER_ID,
+            week_key, job_id, kind, attempt, OWNER_ID, daily_date,
         )
     return row is not None, attempt
 
 async def finish_job(job_id, attempt_id, state="completed"):
     if DB_POOL is None:
         return
+    if state == "planned":
+        raise ValueError("A planned job requires a new run_at")
     async with DB_POOL.acquire() as conn:
-        await conn.execute(
-            "UPDATE lmu_job SET state=$3, updated_at=NOW() "
-            "WHERE job_id=$1 AND attempt_id=$2 AND state='running'",
-            job_id, attempt_id, state,
-        )
+        return await _transition_job(conn, job_id, attempt_id, state)
+
+
+async def _owns_job(conn, job_id, attempt_id):
+    return await conn.fetchval(
+        "SELECT TRUE FROM lmu_job WHERE job_id=$1 AND attempt_id=$2 "
+        "AND state='running' AND lease_until > clock_timestamp() FOR UPDATE",
+        job_id, attempt_id,
+    )
 
 
 async def heartbeat_job(job_id, attempt_id):
@@ -1001,100 +1096,142 @@ async def heartbeat_job(job_id, attempt_id):
     return "ok" if "UPDATE 1" in status else "lost"
 
 
+@asynccontextmanager
+async def _keep_lease(renew):
+    """Refresh an existing claim while an external operation is in progress."""
+    stopped = asyncio.Event()
+    lost = asyncio.Event()
+
+    async def pulse():
+        while not stopped.is_set():
+            try:
+                await asyncio.wait_for(stopped.wait(), timeout=HEARTBEAT_SECONDS)
+            except asyncio.TimeoutError:
+                try:
+                    if await renew():
+                        continue
+                except Exception as exc:
+                    logger.warning("lease heartbeat failed: %s", _safe_error(exc))
+                lost.set()
+                return
+
+    task = asyncio.create_task(pulse())
+    try:
+        yield lost
+    finally:
+        stopped.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _renew_job(job_id, attempt_id):
+    return await heartbeat_job(job_id, attempt_id) == "ok"
+
+
 async def expire_stale_claims():
     if DB_POOL is None:
         return
     async with DB_POOL.acquire() as conn:
         await conn.execute(
-            "UPDATE lmu_job SET state='expired', updated_at=NOW() "
+            "UPDATE lmu_job SET state='expired', owner_id=NULL, attempt_id=NULL, lease_until=NULL, updated_at=NOW() "
             "WHERE state='running' AND lease_until <= clock_timestamp()"
         )
-        # Неопределённый результат отправки не возобновляем автоматически.
-        await conn.execute(
-            """
-            UPDATE lmu_week_recipient SET status='uncertain', updated_at=NOW()
-             WHERE status='sending' AND lease_until <= clock_timestamp()
-            """
+        expired_weeks = await conn.fetch(
+            "SELECT DISTINCT week_key FROM lmu_week_recipient "
+            "WHERE status='sending' AND lease_until <= clock_timestamp()"
         )
+        # A failed process may have reached Telegram. Close the week in the
+        # same transaction if this was its last unfinished recipient.
+        for row in expired_weeks:
+            key = row["week_key"]
+            async with conn.transaction():
+                await _lock_week(conn, key)
+                await conn.execute(
+                    """
+                    UPDATE lmu_week_recipient SET status='uncertain', lease_until=NULL,
+                           finished_at=clock_timestamp(), error_code='lease_expired', updated_at=NOW()
+                     WHERE week_key=$1 AND status='sending' AND lease_until <= clock_timestamp()
+                    """, key,
+                )
+                await _close_processed_week(conn, key)
         await conn.execute(
             """
-            UPDATE lmu_admin_notification SET state='uncertain', updated_at=NOW()
+            UPDATE lmu_admin_notification SET state='uncertain', lease_until=NULL,
+                   error_code='lease_expired', updated_at=NOW()
              WHERE state='reserved' AND lease_until <= clock_timestamp()
             """
         )
 
 
-async def freeze_recipients(week_key, allow_at, window_end):
+async def freeze_recipients(week_key, allow_at, window_end, *, conn):
     """Первый переход send_started_at NULL -> timestamp и заморозка получателей."""
-    if DB_POOL is None:
+    now = await _db_now(conn)
+    row = await conn.fetchrow(
+        """
+        UPDATE lmu_week_state
+           SET send_started_at=clock_timestamp(), recipients_frozen_at=clock_timestamp(),
+               service_version=$2, updated_at=NOW()
+         WHERE week_key=$1 AND confirmed_at IS NOT NULL
+           AND send_completed_at IS NULL AND send_started_at IS NULL AND NOT manual_hold
+           AND $5::timestamptz >= $3 AND $5::timestamptz < $4
+        RETURNING week_key
+        """,
+        week_key, STAGE3_VERSION, allow_at, window_end, now,
+    )
+    if row is None:
         return False
-    async with DB_POOL.acquire() as conn:
-        async with conn.transaction():
-            row = await conn.fetchrow(
-                """
-                UPDATE lmu_week_state
-                   SET send_started_at=clock_timestamp(),
-                       recipients_frozen_at=clock_timestamp(),
-                       service_version=$2, updated_at=NOW()
-                 WHERE week_key=$1
-                   AND confirmed_at IS NOT NULL
-                   AND send_completed_at IS NULL
-                   AND send_started_at IS NULL
-                   AND manual_hold=FALSE
-                   AND clock_timestamp() >= $3
-                   AND clock_timestamp() < $4
-                RETURNING week_key
-                """,
-                week_key, STAGE3_VERSION, allow_at, window_end,
-            )
-            if row is None:
-                return False
-            await conn.execute(
-                """
-                INSERT INTO lmu_week_recipient (week_key, chat_id, status)
-                SELECT $1, chat_id, 'pending' FROM subscribers WHERE daily=1
-                ON CONFLICT (week_key, chat_id) DO NOTHING
-                """,
-                week_key,
-            )
+    await conn.execute(
+        """
+        INSERT INTO lmu_week_recipient (week_key, chat_id, status)
+        SELECT $1, chat_id, 'pending' FROM subscribers WHERE daily=1
+        ON CONFLICT (week_key, chat_id) DO NOTHING
+        """,
+        week_key,
+    )
+    await _close_processed_week(conn, week_key)
     return True
 
 
 async def claim_recipient(week_key, chat_id, attempt_id, job_id=None, job_attempt=None,
-                          allow_at=None, window_end=None, manual=False):
+                          allow_at=None, window_end=None, manual=False, *, snapshot_id=None):
     if DB_POOL is None:
         return True
     async with DB_POOL.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            UPDATE lmu_week_recipient r
-               SET status='sending', attempt_id=$3, owner_id=$4,
-                   lease_until=clock_timestamp() + INTERVAL '2 minutes',
-                   attempts=r.attempts+1, claimed_at=clock_timestamp(), updated_at=NOW()
-             WHERE r.week_key=$1 AND r.chat_id=$2
-               AND r.status IN ('pending','deferred')
-               AND r.attempts < $5
-               AND (r.next_retry_at IS NULL OR r.next_retry_at <= clock_timestamp())
-               AND (r.lease_until IS NULL OR r.lease_until < clock_timestamp())
-               AND EXISTS (SELECT 1 FROM subscribers s
-                            WHERE s.chat_id=r.chat_id AND s.daily=1)
-               AND EXISTS (SELECT 1 FROM lmu_week_state w
-                            WHERE w.week_key=r.week_key
-                              AND w.manual_hold=FALSE
-                              AND w.confirmed_at IS NOT NULL
-                              AND w.send_completed_at IS NULL
-                              AND (w.next_retry_at IS NULL OR w.next_retry_at <= clock_timestamp()))
-               AND ($6::text IS NULL OR EXISTS (
-                    SELECT 1 FROM lmu_job j
-                     WHERE j.job_id=$6 AND j.attempt_id=$7 AND j.state='running'
-                       AND j.lease_until > clock_timestamp()))
-               AND ($8::timestamptz IS NULL OR clock_timestamp() >= $8)
-               AND ($9::timestamptz IS NULL OR clock_timestamp() < $9)
-            RETURNING r.chat_id
-            """,
-            week_key, chat_id, attempt_id, OWNER_ID, RECIPIENT_MAX_ATTEMPTS,
-            job_id, job_attempt, allow_at, window_end,
-        )
+        async with conn.transaction():
+            await _lock_week(conn, week_key)
+            if job_id and not await _owns_job(conn, job_id, job_attempt):
+                return False
+            now = await _db_now(conn)
+            row = await conn.fetchrow(
+                """
+                UPDATE lmu_week_recipient r
+                   SET status='sending', attempt_id=$3, owner_id=$4,
+                       lease_until=clock_timestamp() + INTERVAL '2 minutes',
+                       attempts=r.attempts+1, claimed_at=clock_timestamp(), updated_at=NOW(),
+                       snapshot_ids=CASE WHEN $10::uuid IS NULL OR $10=ANY(r.snapshot_ids)
+                                         THEN r.snapshot_ids ELSE array_append(r.snapshot_ids, $10) END
+                 WHERE r.week_key=$1 AND r.chat_id=$2
+                   AND r.status IN ('pending','deferred')
+                   AND r.attempts < $5
+                   AND (r.next_retry_at IS NULL OR r.next_retry_at <= clock_timestamp())
+                   AND (r.lease_until IS NULL OR r.lease_until < clock_timestamp())
+                   AND EXISTS (SELECT 1 FROM subscribers s WHERE s.chat_id=r.chat_id AND s.daily=1)
+                   AND EXISTS (SELECT 1 FROM lmu_week_state w WHERE w.week_key=r.week_key
+                                  AND NOT w.manual_hold AND w.confirmed_at IS NOT NULL
+                                  AND ($10::uuid IS NULL OR w.snapshot_id=$10)
+                                  AND w.send_completed_at IS NULL
+                                  AND (w.next_retry_at IS NULL OR w.next_retry_at <= clock_timestamp()))
+                   AND ($6::text IS NULL OR EXISTS (
+                       SELECT 1 FROM lmu_job j
+                        WHERE j.job_id=$6 AND j.attempt_id=$7 AND j.state='running' AND j.week_key=r.week_key
+                          AND j.lease_until > clock_timestamp()))
+                   AND ($8::timestamptz IS NULL OR $11::timestamptz >= $8)
+                   AND ($9::timestamptz IS NULL OR $11::timestamptz < $9)
+                RETURNING r.chat_id
+                """,
+                week_key, chat_id, attempt_id, OWNER_ID, RECIPIENT_MAX_ATTEMPTS,
+                job_id, job_attempt, allow_at, window_end, snapshot_id, now,
+            )
     return row is not None
 
 
@@ -1102,13 +1239,19 @@ async def set_recipient_status(week_key, chat_id, status, error_code=None):
     if DB_POOL is None:
         return
     async with DB_POOL.acquire() as conn:
-        await conn.execute(
-            """
-            UPDATE lmu_week_recipient SET status=$3, error_code=$4, updated_at=NOW()
-             WHERE week_key=$1 AND chat_id=$2 AND status IN ('pending','deferred')
-            """,
-            week_key, chat_id, status, error_code,
-        )
+        async with conn.transaction():
+            await _lock_week(conn, week_key)
+            await conn.execute(
+                """
+                UPDATE lmu_week_recipient SET status=$3, error_code=$4, updated_at=NOW(),
+                       finished_at=clock_timestamp(), lease_until=NULL, next_retry_at=NULL
+                 WHERE week_key=$1 AND chat_id=$2 AND status IN ('pending','deferred')
+                   AND ($4 IS DISTINCT FROM 'unsubscribed' OR NOT EXISTS (
+                       SELECT 1 FROM subscribers WHERE chat_id=$2 AND daily=1))
+                """,
+                week_key, chat_id, status, error_code,
+            )
+            await _close_processed_week(conn, week_key)
 
 
 async def finish_recipient(week_key, chat_id, attempt_id, status,
@@ -1116,66 +1259,99 @@ async def finish_recipient(week_key, chat_id, attempt_id, status,
     if DB_POOL is None:
         return
     async with DB_POOL.acquire() as conn:
-        tr = conn.transaction()
-        await tr.start()
-        try:
-            recipient_status = await conn.execute(
+        async with conn.transaction():
+            await _lock_week(conn, week_key)
+            saved = await conn.fetchval(
                 """
                 UPDATE lmu_week_recipient
-                   SET status=$4, error_code=$5, next_retry_at=$6,
-                   lease_until=NULL,
-                   finished_at=CASE WHEN $4 IN ('sent','failed','uncertain','skipped')
-                                    THEN clock_timestamp() ELSE finished_at END,
+                   SET status=CASE WHEN $4='deferred' AND attempts >= $7 THEN 'failed' ELSE $4 END,
+                    error_code=$5,
+                    next_retry_at=CASE WHEN $4='deferred' AND attempts < $7 THEN $6::timestamptz END,
+                    lease_until=NULL,
+                    finished_at=CASE WHEN $4 <> 'deferred' OR attempts >= $7
+                                     THEN clock_timestamp() ELSE finished_at END,
                    updated_at=NOW()
-             WHERE week_key=$1 AND chat_id=$2 AND attempt_id=$3 AND status='sending'
-            """,
-            week_key, chat_id, attempt_id, status, error_code, next_retry_at,
+              WHERE week_key=$1 AND chat_id=$2 AND attempt_id=$3 AND status='sending'
+                AND lease_until > clock_timestamp()
+             RETURNING TRUE
+             """,
+                week_key, chat_id, attempt_id, status, error_code, next_retry_at, RECIPIENT_MAX_ATTEMPTS,
+            )
+            if not saved:
+                return None
+            failures = await conn.fetchval(
+                """
+                UPDATE lmu_week_state SET
+                    system_failures=CASE WHEN $2='uncertain' THEN system_failures+1
+                                         WHEN $2='sent' THEN 0 ELSE system_failures END,
+                    next_retry_at=GREATEST(next_retry_at, $3::timestamptz,
+                        CASE WHEN $2='uncertain' AND system_failures+1 >= $4
+                             THEN clock_timestamp() + $5::interval END),
+                    updated_at=NOW()
+                 WHERE week_key=$1 RETURNING system_failures
+                """,
+                week_key, status, next_retry_at, SYSTEM_FAILURE_LIMIT, timedelta(minutes=WEEKLY_RETRY_MINUTES),
+            )
+            await _close_processed_week(conn, week_key)
+            return failures
+
+
+async def _close_processed_week(conn, key):
+    closed = await conn.fetchval(
+        """
+        UPDATE lmu_week_state w
+           SET send_completed_at=clock_timestamp(), next_retry_at=NULL, updated_at=NOW()
+         WHERE week_key=$1 AND send_started_at IS NOT NULL AND send_completed_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM lmu_week_recipient r WHERE r.week_key=w.week_key
+                            AND r.status IN ('pending','deferred','sending'))
+        RETURNING TRUE
+        """, key,
+    )
+    if closed:
+        await conn.execute(
+            "UPDATE lmu_job SET state='completed', lease_until=NULL, attempt_id=NULL, "
+            "owner_id=NULL, updated_at=NOW() WHERE week_key=$1 AND state IN ('planned','expired','running')",
+            key,
         )
-            if _rowcount(recipient_status) == 0 and "OK" not in str(recipient_status).upper():
-                await tr.rollback()
-                return
-            if next_retry_at is not None:
-                await conn.execute(
-                    "UPDATE lmu_week_state SET next_retry_at=GREATEST("
-                    "COALESCE(next_retry_at, $2::timestamptz), $2::timestamptz), "
-                    "updated_at=NOW() WHERE week_key=$1",
-                    week_key, next_retry_at,
-                )
-            if status in ("sent", "failed", "uncertain", "skipped"):
-                pending = await conn.fetchval(
-                    """
-                    SELECT 1 FROM lmu_week_recipient
-                     WHERE week_key=$1 AND status IN ('pending','sending','deferred')
-                     LIMIT 1
-                    """,
-                    week_key,
-                )
-                if not pending:
-                    await conn.execute(
-                        "UPDATE lmu_week_state SET send_completed_at=clock_timestamp(), "
-                        "next_retry_at=NULL, updated_at=NOW() "
-                        "WHERE week_key=$1 AND send_completed_at IS NULL",
-                        week_key,
-                    )
-            await tr.commit()
-        except Exception:
-            await tr.rollback()
-            raise
+    return closed
 
 
-async def ensure_notification(week_key, kind):
+async def _renew_recipient(key, chat_id, attempt_id, *, job=None):
+    job_id, job_attempt = job or (None, None)
+    async with DB_POOL.acquire() as conn:
+        status = await conn.execute(
+            """
+            UPDATE lmu_week_recipient SET lease_until=clock_timestamp()+$4::interval
+             WHERE week_key=$1 AND chat_id=$2 AND attempt_id=$3 AND status='sending'
+               AND lease_until > clock_timestamp()
+               AND ($5::text IS NULL OR EXISTS (
+                   SELECT 1 FROM lmu_job j
+                    WHERE j.job_id=$5 AND j.week_key=$1 AND j.attempt_id=$6 AND j.state='running'
+                      AND j.lease_until > clock_timestamp()))
+            """,
+            key, chat_id, attempt_id, timedelta(minutes=RECIPIENT_LEASE_MINUTES), job_id, job_attempt,
+        )
+    return _rowcount(status) == 1
+
+
+async def ensure_notification(week_key):
     if DB_POOL is None:
         return
     async with DB_POOL.acquire() as conn:
-        await _ensure_week_row(conn, week_key)
-        await conn.execute(
-            """
-            INSERT INTO lmu_admin_notification (week_key, kind, state)
-            VALUES ($1, $2, 'pending')
-            ON CONFLICT (week_key, kind) DO NOTHING
-            """,
-            week_key, kind,
-        )
+        async with conn.transaction():
+            await _lock_week(conn, week_key)
+            await _ensure_week_row(conn, week_key)
+            await conn.execute(
+                """
+                INSERT INTO lmu_admin_notification (week_key, kind, state, next_retry_at)
+                SELECT $1, 'final_alert', 'pending', max(next_retry_at)
+                  FROM lmu_admin_notification WHERE week_key=$1 AND kind<>'final_alert' AND state='pending'
+                ON CONFLICT (week_key, kind) DO UPDATE
+                    SET next_retry_at=greatest(lmu_admin_notification.next_retry_at, EXCLUDED.next_retry_at)
+                    WHERE lmu_admin_notification.state='pending' AND EXCLUDED.next_retry_at IS NOT NULL
+                """,
+                week_key,
+            )
 
 
 async def claim_notification(week_key, kind):
@@ -1183,17 +1359,34 @@ async def claim_notification(week_key, kind):
         return True, str(uuid.uuid4())
     attempt = str(uuid.uuid4())
     async with DB_POOL.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            UPDATE lmu_admin_notification
-               SET state='reserved', attempt_id=$3, owner_id=$4,
-                   lease_until=clock_timestamp() + INTERVAL '2 minutes', updated_at=NOW()
-             WHERE week_key=$1 AND kind=$2 AND state='pending'
-               AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
-            RETURNING attempt_id
-            """,
-            week_key, kind, attempt, OWNER_ID,
-        )
+        async with conn.transaction():
+            await _lock_week(conn, week_key)
+            await conn.execute(
+                """
+                UPDATE lmu_admin_notification SET state='suppressed', error_code='legacy_alert', updated_at=NOW()
+                 WHERE week_key=$1 AND kind='final_alert' AND state='pending'
+                   AND EXISTS (SELECT 1 FROM lmu_admin_notification
+                               WHERE week_key=$1 AND kind<>'final_alert' AND state IN ('delivered','uncertain'))
+                """, week_key,
+            )
+            await conn.execute(
+                "UPDATE lmu_admin_notification SET state='suppressed', error_code='merged_alert', updated_at=NOW() "
+                "WHERE week_key=$1 AND kind<>'final_alert' AND state='pending'",
+                week_key,
+            )
+            row = await conn.fetchrow(
+                """
+                UPDATE lmu_admin_notification
+                   SET state='reserved', attempt_id=$3, owner_id=$4,
+                       lease_until=clock_timestamp() + INTERVAL '2 minutes', updated_at=NOW()
+                 WHERE week_key=$1 AND kind=$2 AND state='pending'
+                   AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
+                   AND NOT EXISTS (SELECT 1 FROM lmu_admin_notification
+                                   WHERE week_key=$1 AND kind<>'final_alert' AND state='reserved')
+                RETURNING attempt_id
+                """,
+                week_key, kind, attempt, OWNER_ID,
+            )
     return row is not None, attempt
 
 
@@ -1206,8 +1399,9 @@ async def finish_notification(week_key, kind, attempt_id, state,
             """
             UPDATE lmu_admin_notification
                SET state=$4, error_code=COALESCE($5, error_code),
-                   next_retry_at=$6, updated_at=NOW()
-             WHERE week_key=$1 AND kind=$2 AND attempt_id=$3 AND state='reserved'
+                    next_retry_at=$6, lease_until=NULL, updated_at=NOW()
+              WHERE week_key=$1 AND kind=$2 AND attempt_id=$3 AND state='reserved'
+                AND lease_until > clock_timestamp()
             """,
             week_key, kind, attempt_id, state, error_code, next_retry_at,
         )
@@ -1251,6 +1445,17 @@ async def unsubscribe(chat_id):
             """,
             chat_id
         )
+
+
+async def _renew_notification(key, kind, attempt_id):
+    async with DB_POOL.acquire() as conn:
+        status = await conn.execute(
+            "UPDATE lmu_admin_notification SET lease_until=clock_timestamp()+$4::interval "
+            "WHERE week_key=$1 AND kind=$2 AND attempt_id=$3 AND state='reserved' "
+            "AND lease_until > clock_timestamp()",
+            key, kind, attempt_id, timedelta(minutes=ADMIN_NOTIFY_LEASE_MINUTES),
+        )
+    return _rowcount(status) == 1
 
 
 async def set_subscription_from_update(chat_id, daily, update_id):
@@ -1446,11 +1651,13 @@ def resolve_badge_datetime(day, mon, hour, minute, now):
     return min(candidates, key=lambda p: (abs(p[1]), p[1]))[0]
 
 
-async def fetch_racecontrol_events():
+async def fetch_racecontrol_events(*, before_request=None):
     last_err = None
     for attempt in range(3):
         try:
             async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
+                if before_request is not None:
+                    await before_request()
                 r = await client.get(RC_URL, headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -1463,7 +1670,7 @@ async def fetch_racecontrol_events():
                     raise
                 except Exception as exc:
                     raise ScheduleParseError(_safe_error(exc)) from exc
-        except (ScheduleParseError, ScheduleValidationError):
+        except (ScheduleParseError, ScheduleValidationError, ScheduleWriteError):
             raise
         except Exception as e:
             last_err = e
@@ -1627,7 +1834,7 @@ _boot_monotonic = time.monotonic()
 _shutting_down = False
 
 
-def _validate_events(events, now):
+def _validate_events(events, now=None):
     if not isinstance(events, list) or not events:
         return False, "empty events"
     seen = set()
@@ -1643,9 +1850,10 @@ def _validate_events(events, now):
             return False, "invalid start_utc"
         if dt.tzinfo is None:
             return False, "naive start_utc"
-        delta = dt - now
-        if not (-timedelta(days=DAILY_HORIZON_PAST_DAYS) <= delta
-                <= timedelta(days=DAILY_HORIZON_FUTURE_DAYS)):
+        if now is not None and not (
+            now - timedelta(days=DAILY_HORIZON_PAST_DAYS) <= dt
+            <= now + timedelta(days=DAILY_HORIZON_FUTURE_DAYS)
+        ):
             return False, "start outside horizon"
         for key in ("id", "title", "track", "class", "duration"):
             if not isinstance(e.get(key), str):
@@ -1685,7 +1893,7 @@ def _write_cache_atomic(events):
         raise ScheduleWriteError(_safe_error(exc)) from exc
 
 
-async def _perform_update(force, reason):
+async def _perform_update(force, reason, job=None, before_request=None):
     global _last_rc_attempt, _last_rc_success, _last_rc_update
     started = datetime.now(timezone.utc)
     if (not force and _last_rc_success
@@ -1699,21 +1907,23 @@ async def _perform_update(force, reason):
     result = None
     cancelled = False
     authoritative = DB_POOL is not None and capture_allowed(started, control_target_week(started))
-    capture_attempt_id = await begin_control_capture(started) if authoritative else None
+    capture_attempt_id = await begin_control_capture(started, job=job) if authoritative else None
     if authoritative and capture_attempt_id is None:
         failed = UpdateResult(reason, UpdateOutcome.FAILED_WRITE.value, 0, started,
                               datetime.now(timezone.utc), error="control_capture_mark_failed")
         _last_rc_attempt = failed
         return failed
     try:
-        parsed = await fetch_racecontrol_events()
+        parsed = (await fetch_racecontrol_events() if before_request is None
+                  else await fetch_racecontrol_events(before_request=before_request))
         diagnostics = parsed.diagnostics
         ok, err = _validate_events(parsed.events, started)
         if not ok:
             raise ScheduleValidationError(err)
         snapshot = copy.deepcopy(parsed.events)
         composition_signature, times_signature = compute_signatures(snapshot)
-        _write_cache_atomic(snapshot)
+        if DB_POOL is None:
+            _write_cache_atomic(snapshot)
         finished = datetime.now(timezone.utc)
         result = UpdateResult(
             reason=reason,
@@ -1727,14 +1937,13 @@ async def _perform_update(force, reason):
             diagnostics=diagnostics,
         )
         if DB_POOL is not None:
-            if not await publish_schedule(result, capture_attempt_id):
+            if not await publish_schedule(result, capture_attempt_id, job=job):
                 raise ScheduleWriteError("persistent_publish_failed")
-            _db_schedule_events = copy.deepcopy(list(result.snapshot))
+            _cache_committed_schedule(snapshot, finished)
         _last_rc_success = result
         _last_rc_update = finished
         outcome = UpdateOutcome.SUCCESS
-        capture_state = maybe_capture_week_control(result)
-        if capture_state == "error":
+        if DB_POOL is None and maybe_capture_week_control(result) == "error":
             logger.error("week control signature was not saved for the target cycle")
     except ScheduleParseError as exc:
         result, outcome, error = None, UpdateOutcome.FAILED_PARSE, _safe_error(exc)
@@ -1748,6 +1957,12 @@ async def _perform_update(force, reason):
     except Exception as exc:
         result, outcome, error = None, UpdateOutcome.FAILED_FETCH, _safe_error(exc)
     finally:
+        if capture_attempt_id and (result is None or cancelled):
+            try:
+                async with DB_POOL.acquire() as conn:
+                    await _fail_capture(conn, control_target_week(started), capture_attempt_id)
+            except Exception as exc:
+                logger.warning("control capture failure not recorded: %s", _safe_error(exc))
         if result is None and not cancelled:
             result = UpdateResult(reason, outcome.value, 0, started,
                                   datetime.now(timezone.utc), error=error)
@@ -1756,11 +1971,11 @@ async def _perform_update(force, reason):
     return result
 
 
-async def update_rc_cache(*, force=False, reason="manual"):
+async def update_rc_cache(*, force=False, reason="manual", job=None, before_request=None):
     """Единая точка обновления: coalescing без параллельных загрузок."""
     global _inflight_task
     if _inflight_task is None or _inflight_task.done():
-        task = asyncio.create_task(_perform_update(force=force, reason=reason))
+        task = asyncio.create_task(_perform_update(force, reason, job, before_request))
 
         def _clear(done):
             global _inflight_task
@@ -1774,19 +1989,20 @@ async def update_rc_cache(*, force=False, reason="manual"):
     return await asyncio.shield(_inflight_task)
 
 
-def verify_week_confirmation(result, now=None, control=None, manual=False):
+def verify_week_confirmation(result, now=None, control=None, manual=False, *, key=None, persisted=False):
     """Gate: проверяет время, подпись, состав и актуальные старты без доверия флагам."""
     if result is None or not getattr(result, "ok", False):
         return False
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
         return False
-    tue = racing_week_start(now)
-    key = manual_cycle_key(now) if manual else tue.date().isoformat()
-    if key in _blocked_control_weeks:
+    from_db = key is not None
+    key = key or (manual_cycle_key(now) if manual else week_key(now))
+    tue = _week_start(key)
+    if not from_db and key in _blocked_control_weeks:
         return False
     if manual:
-        confirm_at, window_end = manual_send_window(now)
+        confirm_at, window_end = manual_send_window(key)
     else:
         confirm_at = tue + timedelta(hours=WEEKLY_PREPARE_HOUR, minutes=WEEKLY_PREPARE_MINUTE)
         window_end = tue + timedelta(
@@ -1799,9 +2015,10 @@ def verify_week_confirmation(result, now=None, control=None, manual=False):
     finished = result.finished_at
     if started is None or finished is None or started.tzinfo is None or finished.tzinfo is None:
         return False
-    if not (confirm_at <= started < window_end):
-        return False
-    if not (started <= finished < window_end):
+    load_windows = [(confirm_at, window_end)]
+    if manual and persisted:
+        load_windows.append((tue + timedelta(hours=10, minutes=25), auto_send_window(key)[1]))
+    if not any(start <= started <= finished < end for start, end in load_windows):
         return False
     if finished > now:  # результат не может быть из будущего относительно текущего времени
         return False
@@ -1817,7 +2034,9 @@ def verify_week_confirmation(result, now=None, control=None, manual=False):
         return False
     if captured.tzinfo is None:
         return False
-    if not (tue - timedelta(days=7) <= captured <= tue + timedelta(hours=WEEK_CONTROL_HOUR)):
+    if from_db and not capture_allowed(captured, key):
+        return False
+    if not from_db and not (tue - timedelta(days=7) <= captured <= tue + timedelta(hours=WEEK_CONTROL_HOUR)):
         return False
     if not _valid_signature(result.composition_signature):
         return False
@@ -1861,6 +2080,9 @@ async def alert_admin(text, reply_markup=None):
 @guard_job("daily_update")
 async def daily_update_job(attempt=1):
     global _daily_alerted_day
+    if DB_POOL is not None:
+        await _run_daily_update()
+        return
     reason = "daily" if attempt <= 1 else "daily_retry"
     try:
         result = await update_rc_cache(force=True, reason=reason)
@@ -1893,7 +2115,6 @@ async def _weekly_pre_send_retry(attempt, now):
     run_date = now + timedelta(minutes=WEEKLY_RETRY_MINUTES)
     if run_date <= window_end:
         key = week_key(now)
-        await reschedule_job(f"weekly_cycle:{key}", run_date, "weekly_retry", key)
         try:
             scheduler.add_job(weekly_cycle, "date", run_date=run_date,
                               id=f"weekly_cycle:{key}",
@@ -1907,96 +2128,181 @@ async def _weekly_pre_send_retry(attempt, now):
 async def _weekly_final_alert(now):
     global _weekly_alerted_week
     key = week_key(now)
+    if DB_POOL is not None:
+        await ensure_notification(key)
+        return
     if _weekly_alerted_week == key:
         return
     _weekly_alerted_week = key
-    await ensure_notification(key, "final_alert")
-    text = "⛔ Окно повторных попыток завершилось; рассылка пропущена."
-    markup = None
-    if DB_POOL is not None and in_window(now, manual_send_window(now)):
-        state, detail = await _notification_state(key)
-        text += "\n" + detail
-        markup = await _admin_keyboard(key, state)
-        claimed, attempt_id = await claim_notification(key, "final_alert")
-        if claimed:
-            await alert_admin(text, markup)
-            if ADMIN_CHAT_ID:
-                await finish_notification(key, "final_alert", attempt_id, "delivered")
+    await alert_admin("⛔ Окно повторных попыток завершилось; рассылка пропущена.")
+
+
+async def _job_update(job, reason, lost):
+    async def before_request():
+        if lost.is_set():
+            raise ScheduleWriteError("job_lease_lost")
+        renewed = await _renew_job(*job[:2])
+        if not renewed or lost.is_set():
+            raise ScheduleWriteError("job_lease_lost")
+
+    try:
+        return await update_rc_cache(force=True, reason=reason, job=job, before_request=before_request)
+    except Exception as exc:
+        logger.warning("%s update failed: %s", reason, _safe_error(exc))
+        return None
+
+
+async def _ensure_daily_job():
+    job_id = "daily_update"
+    async with DB_POOL.acquire() as conn:
+        async with conn.transaction():
+            await _lock_week(conn, job_id)
+            now = await _db_now(conn)
+            slot = now.replace(hour=0, minute=25, second=0, microsecond=0)
+            if now < slot:
+                return
+            payload = json.dumps({"date": slot.date().isoformat(), "attempt": 1})
+            await conn.execute(
+                """
+                INSERT INTO lmu_job (job_id, kind, run_at, payload) VALUES ($1, $1, $2, $3::jsonb)
+                ON CONFLICT (job_id) DO UPDATE SET state='planned', run_at=$2, payload=$3::jsonb,
+                    attempt_id=NULL, owner_id=NULL, lease_until=NULL, updated_at=NOW()
+                WHERE lmu_job.payload->>'date' < $3::jsonb->>'date'
+                  AND (lmu_job.state <> 'running' OR lmu_job.lease_until <= clock_timestamp())
+                """,
+                job_id, slot, payload,
+            )
+    return slot.date().isoformat()
+
+
+async def _run_daily_update():
+    day = await _ensure_daily_job()
+    if day is not None:
+        await _run_daily_retry(day)
+
+
+async def _run_daily_retry(day):
+    job_id = "daily_update"
+    async with DB_POOL.acquire() as conn:
+        row = await conn.fetchrow("SELECT run_at, payload FROM lmu_job WHERE job_id=$1", job_id)
+    if not row or _json(row["payload"])["date"] != day:
+        return
+    claimed, attempt_id = await claim_job(job_id, job_id, None, row["run_at"], daily_date=day)
+    if not claimed:
+        return
+    async with _keep_lease(lambda: _renew_job(job_id, attempt_id)) as lost:
+        async with DB_POOL.acquire() as conn:
+            actual = await conn.fetchrow(
+                "SELECT payload, clock_timestamp() AS now FROM lmu_job WHERE job_id=$1 AND attempt_id=$2",
+                job_id, attempt_id,
+            )
+        if not actual or _json(actual["payload"])["date"] != day:
             return
-    await alert_admin(text, markup)
+        if actual["now"].date().isoformat() != day:
+            await finish_job(job_id, attempt_id, "abandoned")
+            return
+        attempt = _json(actual["payload"])["attempt"]
+        reason = "daily" if attempt == 1 else "daily_retry"
+        result = await _job_update((job_id, attempt_id, None), reason, lost)
+        if lost.is_set():
+            return
+        if result and result.ok:
+            await finish_job(job_id, attempt_id)
+            return
+        async with DB_POOL.acquire() as conn:
+            now = await _db_now(conn)
+        retry_at = now + timedelta(minutes=DAILY_RETRY_MINUTES)
+        if attempt < DAILY_MAX_ATTEMPTS and retry_at.date().isoformat() == day:
+            await reschedule_job(job_id, retry_at, attempt_id=attempt_id,
+                                 payload={"date": day, "attempt": attempt + 1})
+        elif await finish_job(job_id, attempt_id, "abandoned"):
+            err = result.error if result else "exception"
+            await alert_admin(f"⛔ Ежедневное обновление не удалось после {attempt} попыток: {err}")
+
+
+async def _prepare_week(key):
+    start = _week_start(key) + timedelta(hours=WEEKLY_PREPARE_HOUR, minutes=WEEKLY_PREPARE_MINUTE)
+    send_at, end = auto_send_window(key)
+    async with DB_POOL.acquire() as conn:
+        if not in_window(await _db_now(conn), (start, end)):
+            return
+    job_id = f"weekly_cycle:{key}"
+    claimed, attempt_id = await claim_job(job_id, "weekly_cycle", key, start)
+    if not claimed:
+        return
+    async with _keep_lease(lambda: _renew_job(job_id, attempt_id)) as lost:
+        week = await get_week_row(key)
+        if week["manual_hold"] or week["send_completed_at"]:
+            await finish_job(job_id, attempt_id, "abandoned")
+            return
+        result = None
+        if week["snapshot_id"] is None and not week["send_started_at"]:
+            reason = "weekly_retry" if week["attempt_count"] else "weekly_prepare"
+            result = await _job_update((job_id, attempt_id, key), reason, lost)
+        if lost.is_set():
+            return
+        async with DB_POOL.acquire() as conn:
+            async with conn.transaction():
+                await _lock_week(conn, key)
+                if not await _owns_job(conn, job_id, attempt_id):
+                    return
+                now = await _db_now(conn)
+                row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key=$1", key)
+                if not in_window(now, (start, end)) or row["manual_hold"] or row["send_completed_at"]:
+                    await _transition_job(conn, job_id, attempt_id, "abandoned")
+                    return
+                candidate = _result_from_week(row) if row["snapshot_id"] else result
+                if await _check_week(conn, key, row, candidate, now):
+                    snapshot_id = row["snapshot_id"] or await confirm_week_snapshot(conn, candidate, key)
+                    if snapshot_id is None:
+                        raise RuntimeError("snapshot_not_confirmed")
+                    await _insert_job(conn, f"weekly_digest:{key}", "weekly_digest", key, max(send_at, now))
+                    if not await _transition_job(conn, job_id, attempt_id, "completed"):
+                        raise RuntimeError("job_lost")
+                else:
+                    retry = now + timedelta(minutes=WEEKLY_RETRY_MINUTES)
+                    await conn.execute(
+                        "UPDATE lmu_week_state SET attempt_count=attempt_count+1, updated_at=NOW() "
+                        "WHERE week_key=$1", key,
+                    )
+                    if not await _transition_job(
+                        conn, job_id, attempt_id, "planned" if retry < end else "abandoned", retry,
+                    ):
+                        raise RuntimeError("job_lost")
 
 
 @guard_job("weekly_cycle")
 async def weekly_cycle(attempt=1):
     now = datetime.now(timezone.utc)
+    if DB_POOL is not None:
+        await _prepare_week(week_key(now))
+        return
     tue = racing_week_start(now)
     key = tue.date().isoformat()
     window_end = tue + timedelta(
         hours=WEEKLY_PREPARE_HOUR + WEEKLY_WINDOW_HOURS,
         minutes=WEEKLY_PREPARE_MINUTE,
     )
-    job_id = f"weekly_cycle:{key}"
-    claimed, job_attempt = await claim_job(job_id, "weekly_cycle", key, now)
-    if not claimed:
+    if now >= window_end:
+        await _weekly_final_alert(now)
         return
-    final_state = "expired"
+    reason = "weekly_prepare" if attempt <= 1 else "weekly_retry"
     try:
-        if now >= window_end:
-            await ensure_notification(key, "final_alert")
-            await _weekly_final_alert(now)
-            return
-        reason = "weekly_prepare" if attempt <= 1 else "weekly_retry"
-        try:
-            result = await update_rc_cache(force=True, reason=reason)
-        except Exception as exc:
-            result = None
-            logger.error("weekly update attempt failed: %s", _safe_error(exc))
-        now = datetime.now(timezone.utc)
-        if now >= window_end:
-            await ensure_notification(key, "final_alert")
-            await _weekly_final_alert(now)
-            return
-        confirmed = await db_week_confirmed(result, now)
-        if not confirmed:
-            run_date = now + timedelta(minutes=WEEKLY_RETRY_MINUTES)
-            if run_date < window_end:
-                await reschedule_job(job_id, run_date, "weekly_retry", key)
-                try:
-                    scheduler.add_job(weekly_cycle, "date", run_date=run_date,
-                                      id=job_id, kwargs={"attempt": attempt + 1},
-                                      replace_existing=True)
-                except Exception:
-                    pass
-                final_state = "planned"
-            else:
-                await ensure_notification(key, "cycle_start_failed")
-                await _weekly_final_alert(now)
-            return
-        await confirm_week_snapshot(result, key)
-        send_at = max(now, tue + timedelta(hours=WEEKLY_PREPARE_HOUR, minutes=WEEKLY_DIGEST_MINUTE))
-        if send_at > now:
-            if send_at < window_end:
-                await reschedule_job(f"weekly_digest:{key}", send_at, "weekly_digest", key)
-                try:
-                    scheduler.add_job(weekly_digest, "date", run_date=send_at,
-                                      id=f"weekly_digest:{key}",
-                                      kwargs={"result": result, "attempt": attempt},
-                                      replace_existing=True)
-                except Exception:
-                    pass
-                final_state = "planned"
-            return
-        await weekly_digest(result, attempt=attempt)
-        final = await get_week_row(key)
-        if final and final["send_completed_at"]:
-            final_state = "completed"
-        else:
-            final_state = "planned"
-            retry_at = datetime.now(timezone.utc) + timedelta(minutes=WEEKLY_RETRY_MINUTES)
-            if retry_at < window_end:
-                await reschedule_job(job_id, retry_at, "weekly_retry", key)
-    finally:
-        await finish_job(job_id, job_attempt, final_state)
+        result = await update_rc_cache(force=True, reason=reason)
+    except Exception as exc:
+        result = None
+        logger.error("weekly update attempt failed: %s", _safe_error(exc))
+    now = datetime.now(timezone.utc)
+    if not await db_week_confirmed(result, now):
+        await _weekly_pre_send_retry(attempt, now)
+        return
+    send_at = max(now, auto_send_window(key)[0])
+    if send_at > now:
+        scheduler.add_job(weekly_digest, "date", run_date=send_at,
+                          id=f"weekly_digest:{key}", kwargs={"result": result, "attempt": attempt},
+                          replace_existing=True)
+        return
+    await weekly_digest(result, attempt=attempt)
 
 # ---------- Handlers ----------
 @dp.message(Command("start"))
@@ -2210,6 +2516,18 @@ def has_future_starts(events, now=None):
     return False
 
 
+def _daily_snapshot_date(now, lang):
+    if DB_POOL is None or _db_schedule_loaded_at is None:
+        return None
+    expected = now.replace(hour=0, minute=25, second=0, microsecond=0)
+    if now < expected:
+        expected -= timedelta(days=1)
+    if _db_schedule_loaded_at >= expected:
+        return None
+    label = {"ru": "Данные от", "uk": "Дані від"}.get(lang, "Data from")
+    return f"{label} {_db_schedule_loaded_at:%d.%m.%Y %H:%M} UTC"
+
+
 @dp.message(Command("next"))
 async def cmd_next(msg: types.Message):
     """M4: четыре состояния, без внепланового скрапа."""
@@ -2249,6 +2567,8 @@ async def cmd_next(msg: types.Message):
     order = ["Beginner", "Intermediate", "Advanced"]
     medals = {"Beginner": "🥉", "Intermediate": "🥈", "Advanced": "🥇"}
     lines = [header]
+    if snapshot_date := _daily_snapshot_date(now, lang):
+        lines.append(snapshot_date)
     for cat in order + [c for c in by_cat if c not in order]:
         if cat not in by_cat:
             continue
@@ -2299,6 +2619,8 @@ async def cmd_schedule(msg: types.Message):
     order = ["Beginner", "Intermediate", "Advanced"]
     medals = {"Beginner": "🥉", "Intermediate": "🥈", "Advanced": "🥇"}
     lines = [tr("schedule", lang)]
+    if snapshot_date := _daily_snapshot_date(now, lang):
+        lines.append(snapshot_date)
     for cat in order + [c for c in by_cat if c not in order]:
         if cat not in by_cat:
             continue
@@ -2835,15 +3157,16 @@ async def safe_send(chat_id: int, text: str, *, retries: int = 2) -> SendResult:
     return SendResult.LOCAL
 
 
-async def _digest_rows(week_key, tz_map=None):
+async def _digest_rows(week_key):
     if DB_POOL is None:
         return []
     async with DB_POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT r.chat_id, r.status, r.attempts
+            SELECT r.chat_id, r.attempts, s.daily, s.tz, s.offset_minutes, s.lang
               FROM lmu_week_recipient r
               JOIN lmu_week_state w ON w.week_key = r.week_key
+              LEFT JOIN subscribers s ON s.chat_id=r.chat_id
              WHERE r.week_key=$1 AND r.status IN ('pending','deferred')
                AND (r.next_retry_at IS NULL OR r.next_retry_at <= clock_timestamp())
                AND (w.next_retry_at IS NULL OR w.next_retry_at <= clock_timestamp())
@@ -2851,15 +3174,8 @@ async def _digest_rows(week_key, tz_map=None):
             """,
             week_key,
         )
-    out = []
-    for r in rows:
-        chat_id = int(r["chat_id"])
-        lang = await get_lang(chat_id)
-        tz_name = await get_tz(chat_id)
-        off = await get_offset_minutes(chat_id)
-        active = await is_subscribed(chat_id)
-        out.append((chat_id, active, tz_name, off, lang, int(r["attempts"])))
-    return out
+    return [(r["chat_id"], r["daily"] == 1, r["tz"], r["offset_minutes"], r["lang"], r["attempts"])
+            for r in rows]
 
 
 async def send_weekly_message(chat_id, text):
@@ -2886,77 +3202,103 @@ async def send_weekly_message(chat_id, text):
         return "uncertain", _safe_error(exc), None
 
 
-async def _persistent_digest(key, allow_at, window_end, events, attempt, result, manual=False):
-    job_id = f"weekly_digest:{key}"
-    claimed, job_attempt = await claim_job(job_id, "weekly_digest", key,
-                                           datetime.now(timezone.utc))
-    if not claimed:
-        logger.info("weekly digest already running for %s", key)
-        return
-    completed = False
-    try:
-        await freeze_recipients(key, allow_at, window_end)
-        rows = await _digest_rows(key)
-        consecutive = 0
-        now = datetime.now(timezone.utc)
-        if not (allow_at <= now < window_end) or not await db_week_confirmed(result, now, manual=manual):
-            await ensure_notification(key, "partial_digest")
+async def _persistent_digest(key, job_id=None):
+    job_id = job_id or f"weekly_digest:{key}"
+    async with DB_POOL.acquire() as conn:
+        job = await conn.fetchrow("SELECT * FROM lmu_job WHERE job_id=$1 AND week_key=$2", job_id, key)
+        if not job:
             return
-        for chat_id, active, tz_name, off, lang, attempts in rows:
+        manual = job["kind"] == "digest_resume"
+        window = manual_send_window(key) if manual else auto_send_window(key)
+        if not in_window(await _db_now(conn), window):
+            return
+    claimed, job_attempt = await claim_job(job_id, job["kind"], key, job["run_at"])
+    if not claimed:
+        return
+
+    async with _keep_lease(lambda: _renew_job(job_id, job_attempt)) as lost:
+        async with DB_POOL.acquire() as conn:
+            async with conn.transaction():
+                await _lock_week(conn, key)
+                if not await _owns_job(conn, job_id, job_attempt):
+                    return
+                row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key=$1", key)
+                now = await _db_now(conn)
+                snapshot_id = row["snapshot_id"]
+                payload = _json(job["payload"]) or {}
+                result = _result_from_week(row)
+                if (not in_window(now, window) or (manual and str(snapshot_id) != payload.get("snapshot_id"))
+                        or not await _check_week(conn, key, row, result, now, manual=manual, persisted=True)):
+                    await _transition_job(conn, job_id, job_attempt, "abandoned")
+                    return
+                if row["next_retry_at"] and row["next_retry_at"] > now:
+                    state = "planned" if row["next_retry_at"] < window[1] else "abandoned"
+                    await _transition_job(conn, job_id, job_attempt, state, row["next_retry_at"])
+                    return
+                if row["send_started_at"] is None:
+                    if not await freeze_recipients(key, *window, conn=conn):
+                        await _transition_job(conn, job_id, job_attempt, "abandoned")
+                        return
+        events = future_starts(result.snapshot, now)
+        for chat_id, active, tz_name, off, lang, attempts in await _digest_rows(key):
+            if lost.is_set() or _shutting_down:
+                return
             if not active:
                 await set_recipient_status(key, chat_id, "skipped", "unsubscribed")
                 continue
             if attempts >= RECIPIENT_MAX_ATTEMPTS:
                 await set_recipient_status(key, chat_id, "failed", "attempt_limit")
                 continue
-            now = datetime.now(timezone.utc)
-            if now >= window_end or not (await is_subscribed(chat_id)):
-                await ensure_notification(key, "partial_digest")
-                break
-            if await heartbeat_job(job_id, job_attempt) != "ok":
-                await ensure_notification(key, "partial_digest")
-                break
-            attempt_id = str(uuid.uuid4())
-            if not await claim_recipient(key, chat_id, attempt_id, job_id, job_attempt,
-                                         allow_at, window_end, manual):
-                continue
-            tz, label = resolve_timezone(tz_name or "UTC", off)
+            tz, label = resolve_timezone(tz_name or "UTC", off or 0)
             lines = [tr("weekly_title", lang or "ru")]
             for dt, e in events[:40]:
                 local = dt.astimezone(tz)
                 lines.append(
                     f"• {local.strftime('%d.%m %H:%M')} ({label}) — "
                     f"{e['title']} ({e['track']}) [{e['class']}]")
-            status, error_code, retry_after = await send_weekly_message(chat_id, "\n".join(lines))
-            if status == "sent":
-                await finish_recipient(key, chat_id, attempt_id, "sent")
-                consecutive = 0
-            elif status == "deferred":
-                seconds = max(int(retry_after or 0), WEEKLY_RETRY_MINUTES * 60)
-                await finish_recipient(key, chat_id, attempt_id, "deferred", error_code,
-                                       datetime.now(timezone.utc) + timedelta(seconds=seconds))
-                consecutive = 0
-                await ensure_notification(key, "partial_digest")
+            attempt_id = str(uuid.uuid4())
+            if not await claim_recipient(key, chat_id, attempt_id, job_id, job_attempt,
+                                         *window, manual, snapshot_id=snapshot_id):
+                await set_recipient_status(key, chat_id, "skipped", "unsubscribed")
+                continue
+            if lost.is_set() or _shutting_down:
+                return
+            async with _keep_lease(lambda: _renew_recipient(key, chat_id, attempt_id)) as recipient_lost:
+                renewed = await _renew_recipient(key, chat_id, attempt_id, job=(job_id, job_attempt))
+                if not renewed or lost.is_set() or recipient_lost.is_set() or _shutting_down:
+                    return
+                status, error_code, retry_after = await send_weekly_message(chat_id, "\n".join(lines))
+                retry_at = None
+                if status == "deferred":
+                    async with DB_POOL.acquire() as conn:
+                        now = await _db_now(conn)
+                    retry_at = now + timedelta(seconds=max(int(retry_after or 0), WEEKLY_RETRY_MINUTES * 60))
+                failures = await finish_recipient(key, chat_id, attempt_id, status, error_code, retry_at)
+            if failures is None:
+                return
+            if status == "deferred" or (status == "uncertain" and failures >= SYSTEM_FAILURE_LIMIT):
                 break
-            elif status == "uncertain":
-                await finish_recipient(key, chat_id, attempt_id, "uncertain", error_code)
-                consecutive = 0  # не повторяем uncertain; продолжаем остальных
-            else:
-                await finish_recipient(key, chat_id, attempt_id, status, error_code)
-                consecutive += 1
-                if consecutive >= 10:
-                    await ensure_notification(key, "partial_digest")
-                    break
-        row = await get_week_row(key)
-        if row and row["send_completed_at"]:
-            _weekly_dispatch_week = key
-            completed = True
-    finally:
-        await finish_job(job_id, job_attempt, "completed" if completed else "planned")
+        async with DB_POOL.acquire() as conn:
+            async with conn.transaction():
+                await _lock_week(conn, key)
+                if not await _owns_job(conn, job_id, job_attempt):
+                    return
+                if await _close_processed_week(conn, key):
+                    return
+                now = await _db_now(conn)
+                row = await conn.fetchrow("SELECT manual_hold, next_retry_at, send_completed_at "
+                                          "FROM lmu_week_state WHERE week_key=$1", key)
+                retry_at = max(now + timedelta(minutes=WEEKLY_RETRY_MINUTES), row["next_retry_at"] or now)
+                state = "planned" if retry_at < window[1] and not row["manual_hold"] else "abandoned"
+                await _transition_job(conn, job_id, job_attempt, state, retry_at)
 
-async def weekly_digest(result, attempt=1):
+
+async def weekly_digest(result=None, attempt=1, *, key=None):
     """Единственный безопасный путь рассылки; повтор до отправки через общий цикл."""
     global _weekly_dispatch_week
+    if DB_POOL is not None:
+        await _persistent_digest(key or week_key(datetime.now(timezone.utc)))
+        return
     async with _weekly_dispatch_lock:
         now = datetime.now(timezone.utc)
         if not verify_week_confirmation(result, now):
@@ -3020,10 +3362,6 @@ async def weekly_digest(result, attempt=1):
         if not subs:
             return
         _weekly_dispatch_week = key  # атомарное резервирование перед первой отправкой
-
-        if DB_POOL is not None:
-            await _persistent_digest(key, allow_at, window_end, events, attempt, result)
-            return
 
         consecutive_failures = 0
         active = [row for row in subs if row[4]]
@@ -3195,15 +3533,14 @@ async def _admin_keyboard(week_key, kind):
     # admin can accept a confirmation, so there is no offer to persist then.
     if DB_POOL is None or kind == "completed" or not re.fullmatch(r"[1-9][0-9]{0,15}", ADMIN_CHAT_ID or ""):
         return None
-    row = await get_week_row(week_key)
-    snapshot_id = str(row["snapshot_id"]) if row and row["snapshot_id"] else "none"
+    offer = await _manual_offer(week_key)
     buttons = [[InlineKeyboardButton(text="📊 Статус рассылки", callback_data="adm:st")]]
-    if kind == "not_started":
-        token = await _make_confirm(WEEKLY_MANUAL_START_AT, week_key, snapshot_id)
+    if offer and offer[0] == WEEKLY_MANUAL_START_AT:
+        token = await _make_confirm(offer[0], week_key, offer[1])
         buttons.append([InlineKeyboardButton(
             text="▶️ Запустить рассылку вручную", callback_data=f"adm:st:{token}")])
-    elif kind == "partial":
-        token = await _make_confirm(WEEKLY_MANUAL_RESUME_AT, week_key, snapshot_id)
+    elif offer:
+        token = await _make_confirm(offer[0], week_key, offer[1])
         buttons.append([InlineKeyboardButton(
             text="↻ Возобновить рассылку", callback_data=f"adm:rs:{token}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -3213,11 +3550,10 @@ async def _notification_state(week_key):
     if DB_POOL is None:
         return "unknown", "Нет данных о недельной рассылке."
     row = await get_week_row(week_key)
-    now = datetime.now(timezone.utc)
     if row is None:
         return "not_started", f"Неделя {week_key}: данные отсутствуют. Рассылка не начиналась."
     if row["send_completed_at"]:
-        return "completed", f"Неделя {week_key}: рассылка завершена."
+        return "completed", f"Неделя {week_key}: обработка получателей завершена."
     if row["send_started_at"] is None:
         return "not_started", f"Неделя {week_key}: автоматическая рассылка не начиналась."
     return "partial", f"Неделя {week_key}: рассылка выполнена частично."
@@ -3230,39 +3566,63 @@ async def deliver_admin_notifications():
     async with DB_POOL.acquire() as conn:
         rows = await conn.fetch(
             """
-            SELECT week_key, kind FROM lmu_admin_notification
-             WHERE state IN ('pending','reserved')
+            SELECT DISTINCT week_key FROM lmu_admin_notification
+             WHERE state='pending'
                AND (next_retry_at IS NULL OR next_retry_at <= clock_timestamp())
-             ORDER BY week_key, kind
+             ORDER BY week_key
             """
         )
     for r in rows:
-        key, kind = r["week_key"], r["kind"]
+        key, kind = r["week_key"], "final_alert"
+        async with DB_POOL.acquire() as conn:
+            now = await _db_now(conn)
+        if now < auto_send_window(key)[1]:
+            continue
+        await ensure_notification(key)
         claimed, attempt_id = await claim_notification(key, kind)
         if not claimed:
             continue
-        state, text = await _notification_state(key)
-        if state == "completed":
-            await finish_notification(key, kind, attempt_id, "delivered")
-            continue
-        if not in_window(datetime.now(timezone.utc), manual_send_window(datetime.now(timezone.utc))):
-            # До 16:25 UTC уведомление остаётся pending, а не считается доставленным.
-            await finish_notification(key, kind, attempt_id, "pending")
-            continue
-        try:
-            await bot.send_message(int(ADMIN_CHAT_ID), text,
-                                   reply_markup=await _admin_keyboard(key, state))
-            await finish_notification(key, kind, attempt_id, "delivered")
-        except TelegramRetryAfter as exc:
-            await finish_notification(
-                key, kind, attempt_id, "pending", "retry_after",
-                datetime.now(timezone.utc) + timedelta(seconds=max(int(exc.retry_after), 60)))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            await finish_notification(
-                key, kind, attempt_id, "uncertain", _safe_error(exc),
-                datetime.now(timezone.utc) + timedelta(minutes=WEEKLY_RETRY_MINUTES))
+        async with _keep_lease(lambda: _renew_notification(key, kind, attempt_id)) as lost:
+            try:
+                state, text = await _notification_state(key)
+                if state == "completed" and not await _week_delivery_issues(key):
+                    await finish_notification(key, kind, attempt_id, "suppressed", "already_completed")
+                    continue
+                markup = await _admin_keyboard(key, state) if in_window(now, manual_send_window(key)) else None
+                async with DB_POOL.acquire() as conn:
+                    now = await _db_now(conn)
+                if not in_window(now, manual_send_window(key)):
+                    markup = None
+            except Exception as exc:
+                await finish_notification(key, kind, attempt_id, "pending", _safe_error(exc),
+                                          now + timedelta(minutes=WEEKLY_RETRY_MINUTES))
+                continue
+            if lost.is_set():
+                continue
+            renewed = await _renew_notification(key, kind, attempt_id)
+            if not renewed or lost.is_set():
+                continue
+            try:
+                await bot.send_message(int(ADMIN_CHAT_ID), text, reply_markup=markup)
+            except TelegramRetryAfter as exc:
+                async with DB_POOL.acquire() as conn:
+                    now = await _db_now(conn)
+                await finish_notification(key, kind, attempt_id, "pending", "retry_after",
+                                          now + timedelta(seconds=max(int(exc.retry_after), 60)))
+            except (TelegramForbiddenError, TelegramBadRequest) as exc:
+                await finish_notification(key, kind, attempt_id, "suppressed", _safe_error(exc))
+            except Exception as exc:
+                await finish_notification(key, kind, attempt_id, "uncertain", _safe_error(exc))
+            else:
+                await finish_notification(key, kind, attempt_id, "delivered")
+
+
+async def _week_delivery_issues(key):
+    async with DB_POOL.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT TRUE FROM lmu_week_recipient WHERE week_key=$1 AND "
+            "(status IN ('failed','uncertain') OR error_code='window_closed') LIMIT 1", key,
+        )
 
 
 async def retention_cleanup():
@@ -3270,70 +3630,139 @@ async def retention_cleanup():
     if DB_POOL is None:
         return
     async with DB_POOL.acquire() as conn:
-        await conn.execute(
+        rows = await conn.fetch(
             """
-            DELETE FROM lmu_week_state
-             WHERE updated_at < NOW() - INTERVAL '90 days'
-               AND send_completed_at IS NOT NULL
-               AND manual_hold = FALSE
-               AND NOT EXISTS (SELECT 1 FROM lmu_job j
-                               WHERE j.week_key = lmu_week_state.week_key
-                                 AND j.state IN ('planned','running'))
+            SELECT week_key FROM lmu_week_state WHERE updated_at < NOW()-INTERVAL '90 days' AND NOT manual_hold
+            UNION
+            SELECT c.week_key FROM lmu_control_capture c
+             WHERE c.started_at < NOW()-INTERVAL '90 days'
+               AND NOT EXISTS (SELECT 1 FROM lmu_week_state w WHERE w.week_key=c.week_key)
             """
         )
+        for row in rows:
+            key = row["week_key"]
+            async with conn.transaction():
+                await _lock_week(conn, key)
+                if await _db_now(conn) < manual_send_window(key)[1]:
+                    continue
+                await conn.execute(
+                    """
+                    DELETE FROM lmu_week_state w
+                     WHERE week_key=$1 AND updated_at < NOW()-INTERVAL '90 days' AND NOT manual_hold
+                       AND NOT EXISTS (SELECT 1 FROM lmu_job j WHERE j.week_key=w.week_key
+                                        AND j.state IN ('planned','running','expired'))
+                       AND NOT EXISTS (SELECT 1 FROM lmu_week_recipient r WHERE r.week_key=w.week_key
+                                        AND r.status IN ('pending','deferred','sending'))
+                       AND NOT EXISTS (SELECT 1 FROM lmu_admin_notification n WHERE n.week_key=w.week_key
+                                        AND n.state IN ('pending','reserved'))
+                    """, key,
+                )
+                await conn.execute(
+                    "DELETE FROM lmu_control_capture c WHERE week_key=$1 "
+                    "AND NOT EXISTS (SELECT 1 FROM lmu_week_state w WHERE w.week_key=c.week_key)",
+                    key,
+                )
+
+
+async def _reconcile_week(key, applied):
+    send_at, auto_end = auto_send_window(key)
+    _, manual_end = manual_send_window(key)
+    prepare_at = _week_start(key) + timedelta(hours=WEEKLY_PREPARE_HOUR, minutes=WEEKLY_PREPARE_MINUTE)
+    notify = False
+    async with DB_POOL.acquire() as conn:
+        async with conn.transaction():
+            await _lock_week(conn, key)
+            now = await _db_now(conn)
+            row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key=$1", key)
+            if row and row["manual_hold"]:
+                return
+            if row and now >= manual_end:
+                await conn.execute(
+                    """
+                    UPDATE lmu_week_recipient SET status='skipped', error_code='window_closed',
+                           finished_at=clock_timestamp(), next_retry_at=NULL, updated_at=NOW()
+                     WHERE week_key=$1 AND status IN ('pending','deferred')
+                    """, key,
+                )
+            closed = bool(row and (row["send_completed_at"] or await _close_processed_week(conn, key)))
+            if row and (now >= auto_end or closed):
+                await conn.execute(
+                    """
+                    UPDATE lmu_job SET state=$2, attempt_id=NULL, owner_id=NULL, lease_until=NULL, updated_at=NOW()
+                     WHERE week_key=$1 AND (kind<>'digest_resume' OR $3)
+                       AND (state IN ('planned','expired') OR (state='running' AND lease_until <= clock_timestamp()))
+                    """, key, "completed" if closed else "abandoned", closed or now >= manual_end,
+                )
+            eligible = applied is not None and _week_start(key).date() >= applied.date()
+            if eligible and not closed and in_window(now, (prepare_at, auto_end)):
+                await _ensure_week_row(conn, key)
+                if row and row["snapshot_id"]:
+                    await _insert_job(conn, f"weekly_digest:{key}", "weekly_digest", key,
+                                      max(send_at, row["next_retry_at"] or send_at))
+                elif not row or not row["send_started_at"]:
+                    await _insert_job(conn, f"weekly_cycle:{key}", "weekly_cycle", key, prepare_at)
+            notify = (eligible and ADMIN_CHAT_ID and auto_end <= now < manual_end + timedelta(days=90))
+            if closed and notify:
+                notify = await conn.fetchval(
+                    "SELECT TRUE FROM lmu_week_recipient WHERE week_key=$1 AND "
+                    "(status IN ('failed','uncertain') OR error_code='window_closed') LIMIT 1", key,
+                )
+    if notify:
+        await ensure_notification(key)
+
+
+async def _run_due_job(kind, key, job_id, payload):
+    if _shutting_down:
+        return
+    if kind == "daily_update":
+        await _run_daily_retry(payload["date"])
+    elif kind == "weekly_cycle":
+        await _prepare_week(key)
+    elif kind == "weekly_digest":
+        await weekly_digest(key=key)
+    elif kind == "digest_resume":
+        await _persistent_digest(key, job_id)
 
 
 async def reconcile():
-    """Восстановление пропущенных/просроченных задач и уведомлений."""
-    if _shutting_down:
+    """Rebuild local wake-ups and close stale work using persisted state."""
+    if _shutting_down or DB_POOL is None:
         return
     await expire_stale_claims()
-    await retention_cleanup()
-    if DB_POOL is not None:
-        now = datetime.now(timezone.utc)
-        auto_end = None
-        key = week_key(now)
-        tue = racing_week_start(now)
-        auto_end = tue + timedelta(hours=16, minutes=25)
-        if now >= auto_end:
-            key = manual_cycle_key(now)
-        cycle_tue = datetime.fromisoformat(key + "T00:00:00+00:00")
-        try:
-            async with DB_POOL.acquire() as conn:
-                applied = await conn.fetchval("SELECT applied_at FROM lmu_schema_meta WHERE version=1")
-        except Exception:
-            applied = None
-        # Не создаём ложные уведомления за периоды до внедрения Stage 3.
-        if applied is not None and cycle_tue.date() >= applied.date():
-            row = await get_week_row(key)
-            auto_start = cycle_tue + timedelta(hours=WEEKLY_PREPARE_HOUR, minutes=WEEKLY_PREPARE_MINUTE)
-            if row is None and now >= auto_start:
-                await ensure_notification(key, "cycle_start_failed")
-            if row is not None and row["send_started_at"] is None and now >= auto_start:
-                await ensure_notification(key, "cycle_start_failed")
-            if row is not None and row["send_started_at"] and not row["send_completed_at"]:
-                await ensure_notification(key, "partial_digest")
-            if row is not None and row["next_retry_at"] and row["next_retry_at"] <= now:
-                await ensure_notification(key, "partial_digest")
-            in_auto = cycle_tue <= now < auto_end and auto_start <= now < auto_end
-            needs_restore = (row is None or row["send_started_at"] is None
-                             or (row["send_started_at"] and not row["send_completed_at"]))
-            if in_auto and needs_restore:
-                restored = await result_from_db(key) if (row and row["send_started_at"]) else None
-                if restored is not None or row is None or (row and row["send_started_at"] is None):
-                    jid = f"weekly_digest:{key}" if restored else f"weekly_cycle:{key}"
-                    try:
-                        await reschedule_job(jid, now + timedelta(seconds=5),
-                                             "weekly_digest" if restored else "weekly_cycle", key)
-                        scheduler.add_job(
-                            weekly_digest if restored else weekly_cycle, "date",
-                            run_date=now + timedelta(seconds=5), id=jid,
-                            kwargs={"result": restored, "attempt": 1} if restored else {"attempt": 1},
-                            replace_existing=True,
-                        )
-                    except Exception:
-                        pass
+    await restore_schedule_from_db()
+    async with DB_POOL.acquire() as conn:
+        now = await _db_now(conn)
+        applied = await conn.fetchval("SELECT applied_at FROM lmu_schema_meta WHERE version=1")
+        rows = await conn.fetch(
+            "SELECT week_key FROM lmu_week_state WHERE week_key <= $1 AND NOT manual_hold "
+            "AND (updated_at >= NOW()-INTERVAL '100 days' OR EXISTS "
+            "(SELECT 1 FROM lmu_job j WHERE j.week_key=lmu_week_state.week_key "
+            "AND j.state IN ('planned','running','expired')))",
+            week_key(now),
+        )
+    current = week_key(now)
+    last_ended = current if now >= auto_send_window(current)[1] else week_key(now - timedelta(days=7))
+    for key in sorted({current, last_ended, *(row["week_key"] for row in rows)}):
+        await _reconcile_week(key, applied)
+    await _ensure_daily_job()
+    async with DB_POOL.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT j.job_id, j.kind, j.week_key, j.payload FROM lmu_job j
+            LEFT JOIN lmu_week_state w USING (week_key)
+             WHERE j.state IN ('planned','expired') AND j.run_at <= clock_timestamp()
+               AND NOT COALESCE(w.manual_hold, FALSE)
+               AND (j.job_id='daily_update' OR j.kind IN ('weekly_cycle','weekly_digest','digest_resume'))
+             ORDER BY j.run_at
+            """
+        )
+    for row in rows:
+        scheduler.add_job(
+            _run_due_job, "date", id=f"due:{row['job_id']}", replace_existing=True,
+            args=(row["kind"], row["week_key"], row["job_id"], _json(row["payload"])),
+        )
     await deliver_admin_notifications()
+    await retention_cleanup()
 
 @dp.callback_query(F.data == "adm:st")
 async def cb_admin_digest_status(callback: types.CallbackQuery):
@@ -3367,47 +3796,107 @@ async def _queue_manual_digest(callback, mode):
     await _try_telegram_reply(callback.answer)
 
 
+def _snapshot_token(value):
+    return None if value is None or str(value) == "none" else str(value)
+
+
+async def _manual_offer(key):
+    if DB_POOL is None:
+        return None
+    async with DB_POOL.acquire() as conn:
+        async with conn.transaction():
+            await _lock_week(conn, key)
+            row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key=$1", key)
+            return await _manual_offer_locked(conn, key, row, await _db_now(conn))
+
+
+async def _manual_offer_locked(conn, key, row, now):
+    if not in_window(now, manual_send_window(key)):
+        return None
+    if row and (row["manual_hold"] or row["send_completed_at"]):
+        return None
+    if not await _trusted_control(conn, key, row):
+        return None
+    if await conn.fetchval(
+        """
+        SELECT 1 FROM lmu_job WHERE week_key=$1
+           AND ((kind IN ('weekly_digest','digest_resume') AND state='running'
+                 AND lease_until > clock_timestamp())
+                OR (kind='digest_resume' AND state IN ('planned','expired')))
+        LIMIT 1
+        """, key,
+    ):
+        return None
+    if not row or row["send_started_at"] is None:
+        return WEEKLY_MANUAL_START_AT, _snapshot_token(row["snapshot_id"] if row else None)
+    if _result_from_week(row) is None or not await conn.fetchval(
+        "SELECT 1 FROM lmu_week_recipient WHERE week_key=$1 AND status IN ('pending','deferred') "
+        "AND attempts < $2 LIMIT 1", key, RECIPIENT_MAX_ATTEMPTS,
+    ):
+        return None
+    return WEEKLY_MANUAL_RESUME_AT, str(row["snapshot_id"])
+
+
 async def _run_manual_digest(mode, payload, reply):
-    now = datetime.now(timezone.utc)
-    key, snapshot_id = payload["week_key"], payload["snapshot_id"]
-    window = manual_send_window(now)
-    if manual_cycle_key(now) != key or not in_window(now, window):
+    key = payload["week_key"]
+    snapshot_id = _snapshot_token(payload["snapshot_id"])
+    window = manual_send_window(key)
+    async with DB_POOL.acquire() as conn:
+        now = await _db_now(conn)
+    if not in_window(now, window):
         await reply("Ручное окно закрыто.")
         return
-    row = await get_week_row(key)
     start = mode == WEEKLY_MANUAL_START_AT
-    if start:
-        if row is None or row["send_started_at"] is not None:
-            await reply("Ручной запуск возможен только для не начатой рассылки.")
-            return
-        if row["manual_hold"] or str(row["snapshot_id"]) != snapshot_id:
-            await reply("Состояние недели изменилось; кнопка недействительна.")
-            return
-    elif (row is None or row["send_started_at"] is None or row["send_completed_at"]
-          or not row["confirmed_snapshot"] or row["manual_hold"] or str(row["snapshot_id"]) != snapshot_id):
-        await reply("Возобновление невозможно: нет активной частичной рассылки.")
+    if await _manual_offer(key) != (mode, snapshot_id):
+        await reply("Состояние недели изменилось; кнопка недействительна.")
         return
-
-    result = await update_rc_cache(force=True, reason=mode)
-    now = datetime.now(timezone.utc)
-    if not in_window(now, window) or not await db_week_confirmed(result, now, manual=True):
-        await reply("Неделя не подтверждена; рассылка не запущена." if start
-                    else "Снимок не подтверждён; возобновление невозможно.")
+    previous = await result_from_db(key)
+    refresh = start or previous is None or not future_starts(previous.snapshot, now)
+    result = await update_rc_cache(force=True, reason=mode) if refresh else previous
+    job_id, reason = await _authorize_manual_digest(key, mode, snapshot_id, result, refresh)
+    if job_id is None:
+        await reply(reason)
         return
-    if start:
-        await confirm_week_snapshot(result, key)
-        await freeze_recipients(key, window[0], window[1])
-    elif result.composition_signature != row["composition_signature"]:
-        await reply("Состав недели изменился; возобновление с новым снимком запрещено.")
-        return
-    await _persistent_digest(key, window[0], window[1],
-                             future_starts(result.snapshot, now), 1, result, manual=True)
+    await _persistent_digest(key, job_id)
     final = await get_week_row(key)
     completed = final and final["send_completed_at"]
     if start:
         await reply("Ручная рассылка завершена." if completed else "Ручная рассылка выполнена частично.")
     else:
         await reply("Возобновление завершено." if completed else "Возобновление выполнено частично.")
+
+
+async def _authorize_manual_digest(key, mode, expected_id, result, refresh):
+    async with DB_POOL.acquire() as conn:
+        async with conn.transaction():
+            await _lock_week(conn, key)
+            row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key=$1", key)
+            now = await _db_now(conn)
+            if await _manual_offer_locked(conn, key, row, now) != (mode, expected_id):
+                return None, "Состояние недели изменилось; кнопка недействительна."
+            if not await _check_week(conn, key, row, result, now, manual=True, persisted=not refresh):
+                return None, ("Неделя не подтверждена; рассылка не запущена."
+                              if mode == WEEKLY_MANUAL_START_AT
+                              else "Снимок не подтверждён; возобновление невозможно.")
+            if mode == WEEKLY_MANUAL_RESUME_AT and result.composition_signature != row["composition_signature"]:
+                return None, "Состав недели изменился; возобновление с новым снимком запрещено."
+            if row is None or row["control_state"] == "missing":
+                control = await _trusted_control(conn, key, row)
+                await _ensure_week_row(conn, key)
+                await conn.execute(
+                    "UPDATE lmu_week_state SET control_state='valid', control_signature=$2, control_captured_at=$3 "
+                    "WHERE week_key=$1", key, control["composition_signature"],
+                    datetime.fromisoformat(control["captured_at"]),
+                )
+            snapshot_id = (await confirm_week_snapshot(conn, result, key, replace=True)
+                           if refresh else row["snapshot_id"])
+            if snapshot_id is None:
+                raise RuntimeError("snapshot_not_confirmed")
+            retry_at = max(now, row["next_retry_at"] or now) if row else now
+            # A token authorizes only this persisted version and manual window.
+            job_id = f"digest_resume:{key}:{uuid.uuid4().hex}"
+            await _insert_job(conn, job_id, "digest_resume", key, retry_at, {"snapshot_id": str(snapshot_id)})
+            return job_id, None
 
 # ---------- Admin panel Stage 4 ----------
 def _admin_panel_keyboard(lang):
@@ -3787,14 +4276,12 @@ async def _admin_digest_keyboard(week_key, lang):
     rows = [[InlineKeyboardButton(text=("🔄 Обновить" if ru else "🔄 Refresh"), callback_data="admin:digest")],
             [InlineKeyboardButton(text=("⬅️ Назад" if ru else "⬅️ Back"), callback_data="admin:panel")]]
     try:
-        row = await get_week_row(week_key)
-        state, _ = await _notification_state(week_key)
-        snapshot_id = str(row["snapshot_id"]) if row and row.get("snapshot_id") else "none"
-        if state == "not_started":
-            token = await _make_confirm(WEEKLY_MANUAL_START_AT, week_key, snapshot_id)
+        offer = await _manual_offer(week_key)
+        if offer and offer[0] == WEEKLY_MANUAL_START_AT:
+            token = await _make_confirm(offer[0], week_key, offer[1])
             rows.insert(0, [InlineKeyboardButton(text=("▶️ Запустить рассылку вручную" if ru else "▶️ Start digest manually"), callback_data=f"adm:st:{token}")])
-        elif state == "partial":
-            token = await _make_confirm(WEEKLY_MANUAL_RESUME_AT, week_key, snapshot_id)
+        elif offer:
+            token = await _make_confirm(offer[0], week_key, offer[1])
             rows.insert(0, [InlineKeyboardButton(text=("↻ Возобновить рассылку" if ru else "↻ Resume digest"), callback_data=f"adm:rs:{token}")])
     except Exception:
         pass
@@ -4043,7 +4530,8 @@ async def main():
                       hour=WEEKLY_PREPARE_HOUR, minute=WEEKLY_PREPARE_MINUTE)
     scheduler.add_job(cleanup_inactive, "cron", hour=3, minute=0)
     scheduler.add_job(cleanup_admin_actions, "cron", hour=3, minute=0)
-    scheduler.add_job(reconcile, "interval", minutes=1, id="reconcile")
+    scheduler.add_job(reconcile, "interval", minutes=1, id="reconcile",
+                      next_run_time=datetime.now(timezone.utc))
     scheduler.start()
     asyncio.create_task(admin_action_worker())
 
