@@ -144,8 +144,38 @@ class ConfigTests(unittest.TestCase):
         with patch.object(bot, "WEBHOOK_URL", url), patch.object(bot, "WEBHOOK_SECRET", "ok_123-ABC"):
             bot.validate_config()
 
+    def test_validate_config_requires_refresh_secret(self):
+        with patch.object(bot, "WEBHOOK_URL", "https://example.invalid/webhook"), \
+                patch.object(bot, "WEBHOOK_SECRET", "ok_123-ABC"), \
+                patch.object(bot, "REFRESH_SECRET", None):
+            with self.assertRaises(SystemExit):
+                bot.validate_config()
+
+    def test_validate_config_rejects_invalid_admin_chat_id(self):
+        for bad in ("0", "01", "-1", "abc", "1.5", "12345678901234567"):
+            with self.subTest(admin=bad), \
+                    patch.object(bot, "WEBHOOK_URL", "https://example.invalid/webhook"), \
+                    patch.object(bot, "WEBHOOK_SECRET", "ok_123-ABC"), \
+                    patch.object(bot, "ADMIN_CHAT_ID", bad):
+                with self.assertRaises(SystemExit):
+                    bot.validate_config()
+        with patch.object(bot, "WEBHOOK_URL", "https://example.invalid/webhook"), \
+                patch.object(bot, "WEBHOOK_SECRET", "ok_123-ABC"), \
+                patch.object(bot, "ADMIN_CHAT_ID", "1234567890123456"):
+            bot.validate_config()
+
+    def test_python_version_pin_is_render_supported(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertFalse((root / "runtime.txt").exists())
+        self.assertEqual((root / ".python-version").read_text(encoding="utf-8").strip(),
+                         "3.11.9")
+
     def test_main_fails_fast_before_init_db(self):
         with patch.object(bot, "validate_config", side_effect=SystemExit("bad config")), \
+                patch.object(bot, "_shutting_down", False), \
+                patch.object(bot, "_shutdown_deadline", None), \
+                patch.object(bot, "_stop_event", None), \
+                patch.object(bot, "_app_runner", None), \
                 patch.object(bot, "init_db", new=AsyncMock()) as init_db:
             with self.assertRaises(SystemExit):
                 asyncio.run(bot.main())
@@ -168,6 +198,10 @@ class ConfigTests(unittest.TestCase):
         site.start = AsyncMock()
         with patch.object(bot, "validate_config") as validate, \
                 patch.object(bot, "DATA_DIR", MagicMock()), \
+                patch.object(bot, "_shutting_down", False), \
+                patch.object(bot, "_shutdown_deadline", None), \
+                patch.object(bot, "_stop_event", None), \
+                patch.object(bot, "_app_runner", None), \
                 patch.object(bot, "init_db", new=AsyncMock()), \
                 patch.object(bot.bot, "delete_my_commands", new=AsyncMock()), \
                 patch.object(bot.bot, "set_my_commands", new=AsyncMock()), \

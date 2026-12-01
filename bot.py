@@ -18,6 +18,11 @@ from enum import Enum
 from functools import wraps
 from pathlib import Path
 from zoneinfo import ZoneInfo
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
 import asyncpg
 import httpx
@@ -38,6 +43,8 @@ from aiogram.exceptions import (
     TelegramNetworkError,
     TelegramRetryAfter,
     TelegramServerError,
+    TelegramUnauthorizedError,
+    ClientDecodeError,
 )
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -53,6 +60,7 @@ ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")
 REFRESH_SECRET = os.getenv("REFRESH_SECRET")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET")
 _WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
+_ADMIN_CHAT_ID_RE = re.compile(r"^[1-9][0-9]{0,15}$")
 
 if not TOKEN:
     raise SystemExit("BOT_TOKEN is not set")
@@ -63,6 +71,12 @@ def validate_config() -> None:
         raise SystemExit("WEBHOOK_URL and WEBHOOK_SECRET are required")
     if WEBHOOK_SECRET and not _WEBHOOK_SECRET_RE.fullmatch(WEBHOOK_SECRET):
         raise SystemExit("WEBHOOK_SECRET must match ^[A-Za-z0-9_-]{1,256}$")
+    if not DATABASE_URL:
+        raise SystemExit("DATABASE_URL is required")
+    if not REFRESH_SECRET:
+        raise SystemExit("REFRESH_SECRET is required")
+    if not ADMIN_CHAT_ID or not _ADMIN_CHAT_ID_RE.fullmatch(str(ADMIN_CHAT_ID)):
+        raise SystemExit("ADMIN_CHAT_ID must be a positive numeric private chat id")
 
 
 DATA_DIR = Path(os.getenv("DATA_DIR", str(Path(__file__).parent / "data")))
@@ -77,6 +91,7 @@ DAILY_HORIZON_FUTURE_DAYS = 14
 DAILY_RETRY_MINUTES = 10
 DAILY_MAX_ATTEMPTS = 3
 WEEKLY_RETRY_MINUTES = 15
+WEEKLY_SEND_PAUSE_SECONDS = 0.05
 WEEKLY_WINDOW_HOURS = 6
 WEEKLY_PREPARE_HOUR = 10
 WEEKLY_PREPARE_MINUTE = 25
@@ -90,7 +105,7 @@ DB_INIT_TOTAL_BUDGET = 31.0
 DB_INIT_ATTEMPT_TIMEOUT = 10.0
 DB_INIT_BACKOFF = (1, 2, 4, 8)
 STAGE3_VERSION = "stage3-1"
-APP_VERSION = "stage4-1"
+APP_VERSION = "stage5c"
 OWNER_ID = uuid.uuid4().hex
 WEEKLY_MANUAL_START_AT = "manual_start"
 WEEKLY_MANUAL_RESUME_AT = "manual_resume"
@@ -102,12 +117,18 @@ ADMIN_NOTIFY_LEASE_MINUTES = 2
 HEARTBEAT_SECONDS = 30
 SYSTEM_FAILURE_LIMIT = 10
 CONFIRM_TOKEN_TTL_SECONDS = 300
+SHUTDOWN_BUDGET_SECONDS = 25.0
+SHUTDOWN_GRACE_SECONDS = 5.0
 REAL_GET_RUNNING_LOOP = asyncio.get_running_loop
 REAL_WAIT_FOR = asyncio.wait_for
 REAL_SLEEP = asyncio.sleep
 REAL_ALL_TASKS = asyncio.all_tasks
 REAL_CURRENT_TASK = asyncio.current_task
 REAL_GATHER = asyncio.gather
+REAL_CANCELLED_ERROR = asyncio.CancelledError
+REAL_WAIT = asyncio.wait
+REAL_ENSURE_FUTURE = asyncio.ensure_future
+REAL_FIRST_COMPLETED = asyncio.FIRST_COMPLETED
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -336,23 +357,6 @@ def format_duration(dur):
     return dur
 
 
-def parse_duration_minutes(dur):
-    """H5: длительность в минутах; 30 — безопасный fallback."""
-    s = (str(dur) if dur else "").lower()
-    s = s.replace("minutes", "min").replace("minute", "min")
-    s = s.replace("hours", "h").replace("hour", "h")
-    total, matched = 0, False
-    m = re.search(r"(\d+)\s*h", s)
-    if m:
-        total += int(m.group(1)) * 60
-        matched = True
-    m = re.search(r"(\d+)\s*min", s)
-    if m:
-        total += int(m.group(1))
-        matched = True
-    return total if matched and total > 0 else 30
-
-
 _db_schedule_events = None
 _db_schedule_loaded_at = None
 
@@ -429,6 +433,10 @@ class UpdateResult:
 def _safe_error(exc):
     """Только тип исключения: без токенов, заголовков и traceback."""
     return type(exc).__name__
+
+
+def _mass_send_disabled() -> bool:
+    return os.getenv("DISABLE_AUTO_DIGEST", "").lower() in ("1", "true", "yes")
 
 
 def _rowcount(status):
@@ -598,6 +606,25 @@ def maybe_capture_week_control(result):
 
 
 # ---------- DB ----------
+async def _close_pool(pool, deadline):
+    """Close a pool inside the shared shutdown budget; terminate on timeout."""
+    try:
+        left = max(0.0, deadline - time.monotonic())
+        if left > 0:
+            await _await_within(pool.close(), left, "pool close")
+            return
+        logger.warning("pool close skipped: shutdown budget exhausted")
+    except REAL_CANCELLED_ERROR:
+        pool.terminate()
+        raise
+    except Exception as exc:
+        logger.warning("pool close failed: %s", _safe_error(exc))
+    try:
+        pool.terminate()
+    except Exception as exc:
+        logger.warning("pool terminate failed: %s", _safe_error(exc))
+
+
 async def init_db():
     global DB_POOL
     pool = await asyncpg.create_pool(
@@ -606,11 +633,8 @@ async def init_db():
     )
     try:
         await validate_schema(pool)
-    except (Exception, asyncio.CancelledError):
-        try:
-            await REAL_WAIT_FOR(pool.close(), timeout=5)
-        except (Exception, asyncio.CancelledError):
-            pool.terminate()
+    except (Exception, REAL_CANCELLED_ERROR):
+        await _close_pool(pool, time.monotonic() + SHUTDOWN_GRACE_SECONDS)
         raise
     DB_POOL = pool
 
@@ -642,7 +666,7 @@ async def init_db_with_retry():
             await REAL_WAIT_FOR(init_db(), timeout=min(DB_INIT_ATTEMPT_TIMEOUT, left))
             logger.info("database ready (attempt %s)", attempt)
             return
-        except asyncio.CancelledError:
+        except REAL_CANCELLED_ERROR:
             raise
         except _TRANSIENT_DB_ERRORS as exc:
             last = exc
@@ -1296,6 +1320,54 @@ async def finish_recipient(week_key, chat_id, attempt_id, status,
             return failures
 
 
+async def record_system_failure(week_key, now=None):
+    """Count a service-wide Telegram refusal without condemning recipients."""
+    if DB_POOL is None:
+        return 0
+    now = now or datetime.now(timezone.utc)
+    async with DB_POOL.acquire() as conn:
+        async with conn.transaction():
+            await _lock_week(conn, week_key)
+            return await conn.fetchval(
+                """
+                UPDATE lmu_week_state SET
+                    system_failures=system_failures+1,
+                    next_retry_at=GREATEST(next_retry_at, $2::timestamptz + $3::interval),
+                    updated_at=NOW()
+                 WHERE week_key=$1 RETURNING system_failures
+                """,
+                week_key, now, timedelta(minutes=WEEKLY_RETRY_MINUTES),
+            )
+
+
+async def release_recipient_after_service_failure(week_key, chat_id, attempt_id):
+    """Roll back the claim for a global Telegram refusal (e.g. 401).
+
+    The service failure is not a recipient fault: the personal attempt counter
+    must not grow, and the recipient stays claimable for a normal resume.
+    """
+    if DB_POOL is None:
+        return
+    async with DB_POOL.acquire() as conn:
+        async with conn.transaction():
+            await _lock_week(conn, week_key)
+            await conn.execute(
+                """
+                UPDATE lmu_week_recipient
+                   SET status='pending',
+                       attempts=GREATEST(attempts-1, 0),
+                       error_code='service_unavailable',
+                       lease_until=NULL,
+                       next_retry_at=NULL,
+                       finished_at=NULL,
+                       updated_at=NOW()
+                 WHERE week_key=$1 AND chat_id=$2 AND attempt_id=$3
+                   AND status='sending' AND lease_until > clock_timestamp()
+                """,
+                week_key, chat_id, attempt_id,
+            )
+
+
 async def _close_processed_week(conn, key):
     closed = await conn.fetchval(
         """
@@ -1716,11 +1788,34 @@ def parse_rc_html(html, now=None):
         "cards_with_badges": 0,
         "cards_without_badges": 0,
         "cards_missing_fields": 0,
+        "containers_found": 0,
+        "containers_with_badges": 0,
+        "containers_empty": 0,
+        "cards_without_container": 0,
+        "structure_mismatch": 0,
         "badges_seen": 0,
         "badges_parsed": 0,
         "badges_failed": 0,
         "duplicate_badges": 0,
     }
+    # Independent completeness anchor: the confirmed RaceControl block always
+    # keeps h4, race-header and marquee-content together. A card that drops out
+    # of the CSS selector must still be visible here, otherwise the schedule is
+    # partial and must not be published as a new weekly composition.
+    independent = []
+    for heading in soup.find_all("h4"):
+        block = heading.parent
+        if block is None:
+            continue
+        if block.find("div", class_="marquee-content", recursive=False) is None:
+            continue
+        if not block.find_all("div", class_="race-header", recursive=False):
+            continue
+        independent.append((heading.get_text(strip=True), block))
+    parsed_ids = {id(card) for card in cards}
+    independent_ids = {id(block) for _, block in independent}
+    diagnostics["structure_mismatch"] = len(parsed_ids ^ independent_ids)
+
     events = []
     for card in cards:
         title_el = card.find("h4")
@@ -1752,8 +1847,20 @@ def parse_rc_html(html, now=None):
             diagnostics["cards_missing_fields"] += 1
             continue
 
-        marquee = card.find("div", class_="marquee-content")
-        badges = marquee.find_all("span", class_="badge") if marquee else []
+        marquees = card.find_all("div", class_="marquee-content")
+        diagnostics["containers_found"] += len(marquees)
+        if not marquees:
+            diagnostics["cards_without_container"] += 1
+            diagnostics["cards_without_badges"] += 1
+            continue
+        badges = []
+        for marquee in marquees:
+            found = marquee.find_all("span", class_="badge")
+            if not found:
+                diagnostics["containers_empty"] += 1
+            else:
+                diagnostics["containers_with_badges"] += 1
+            badges.extend(found)
         if not badges:
             diagnostics["cards_without_badges"] += 1
             continue
@@ -1811,6 +1918,12 @@ def parse_rc_html(html, now=None):
         raise ScheduleParseError("no race cards")
     if diagnostics["cards_missing_fields"]:
         raise ScheduleValidationError("cards with missing required fields")
+    if diagnostics["cards_without_container"]:
+        raise ScheduleParseError("card without marquee container")
+    if diagnostics["structure_mismatch"]:
+        raise ScheduleParseError("incomplete schedule: race card missing from selector")
+    if diagnostics["containers_empty"]:
+        raise ScheduleParseError("empty marquee container")
     if diagnostics["cards_without_badges"] or diagnostics["badges_seen"] == 0:
         raise ScheduleParseError("cards without time badges")
     if (diagnostics["badges_failed"]
@@ -1832,6 +1945,9 @@ _blocked_control_weeks: set[str] = set()
 _weekly_dispatch_lock = asyncio.Lock()
 _boot_monotonic = time.monotonic()
 _shutting_down = False
+_shutdown_deadline = None
+_stop_event = None
+_app_runner = None
 
 
 def _validate_events(events, now=None):
@@ -1894,7 +2010,7 @@ def _write_cache_atomic(events):
 
 
 async def _perform_update(force, reason, job=None, before_request=None):
-    global _last_rc_attempt, _last_rc_success, _last_rc_update
+    global _last_rc_attempt, _last_rc_success, _last_rc_update, _blocked_control_weeks
     started = datetime.now(timezone.utc)
     if (not force and _last_rc_success
             and (started - _last_rc_success.finished_at).total_seconds() < UPDATE_MIN_INTERVAL_SECONDS):
@@ -1946,8 +2062,10 @@ async def _perform_update(force, reason, job=None, before_request=None):
         if DB_POOL is None and maybe_capture_week_control(result) == "error":
             logger.error("week control signature was not saved for the target cycle")
     except ScheduleParseError as exc:
+        _blocked_control_weeks.add(control_target_week(started))
         result, outcome, error = None, UpdateOutcome.FAILED_PARSE, _safe_error(exc)
     except ScheduleValidationError as exc:
+        _blocked_control_weeks.add(control_target_week(started))
         result, outcome, error = None, UpdateOutcome.FAILED_VALIDATION, _safe_error(exc)
     except ScheduleWriteError as exc:
         result, outcome, error = None, UpdateOutcome.FAILED_WRITE, _safe_error(exc)
@@ -2273,6 +2391,9 @@ async def _prepare_week(key):
 
 @guard_job("weekly_cycle")
 async def weekly_cycle(attempt=1):
+    if os.getenv("DISABLE_AUTO_DIGEST", "").lower() in ("1", "true", "yes"):
+        logger.info("weekly_cycle skipped: DISABLE_AUTO_DIGEST is set")
+        return
     now = datetime.now(timezone.utc)
     if DB_POOL is not None:
         await _prepare_week(week_key(now))
@@ -2592,6 +2713,52 @@ async def cmd_next(msg: types.Message):
     await msg.answer("\n".join(lines), reply_markup=kb)
 
 
+def format_schedule_body(events, now, tz, label):
+    """Единый формат расписания для кнопки «Расписание» и еженедельной рассылки.
+
+    Источник данных выбирает вызывающая сторона: /schedule передаёт актуальный
+    кэш, рассылка — только события утверждённого snapshot недели. Группировка
+    Beginner / Intermediate / Advanced, названия серий, трассы, длительность,
+    отсутствие повторов и сгруппированные времена стартов одинаковы в обоих
+    путях; отдельные даты стартов не выводятся.
+    """
+    by_cat = {}
+    durations = {}
+    for e in events:
+        try:
+            dt = parse_dt(e["start_utc"])
+        except Exception:
+            continue
+        cat = (e.get("class") or "").strip() or "Other"
+        key = (e.get("title"), e.get("track"))
+        by_cat.setdefault(cat, {}).setdefault(key, []).append(dt)
+        # Длительность принадлежит конкретной комбинации категории и серии:
+        # одинаковые title/track в разных категориях могут длиться по-разному.
+        durations[(cat, key)] = e.get("duration", "")
+    order = ["Beginner", "Intermediate", "Advanced"]
+    medals = {"Beginner": "🥉", "Intermediate": "🥈", "Advanced": "🥇"}
+    lines = []
+    for cat in order + [c for c in by_cat if c not in order]:
+        if cat not in by_cat:
+            continue
+        medal = medals.get(cat, "🏅")
+        lines.append(f"\n{medal} {cat} {medal}")
+        races = sorted(by_cat[cat].items(), key=lambda x: min(x[1]))
+        for idx, ((title, track), times) in enumerate(races):
+            future_times = [t for t in times if t > now]
+            times_sorted = list(dict.fromkeys(
+                t.astimezone(tz).strftime("%H:%M") for t in sorted(future_times)))
+            duration = durations.get((cat, (title, track)), "")
+            dur_str = f" ({format_duration(duration)})" if duration else ""
+            lines.append(f"• {title} — {track}{dur_str}")
+            if future_times:
+                lines.append(f"⏰ {', '.join(times_sorted)} ({label})")
+            if idx < len(races) - 1:
+                lines.append("")
+        lines.append("")
+    return "\n".join(lines)
+
+
 @dp.message(Command("schedule"))
 async def cmd_schedule(msg: types.Message):
     """M3: последний корректный состав, прошедшие времена скрываются только при выводе."""
@@ -2605,78 +2772,15 @@ async def cmd_schedule(msg: types.Message):
     off = await get_offset_minutes(msg.chat.id)
     tz = get_tzinfo(tz_name, off)
     label = tz_label(tz_name, off)
-    by_cat = {}
-    durations = {}
-    for e in events:
-        try:
-            dt = parse_dt(e["start_utc"])
-        except Exception:
-            continue
-        cat = (e.get("class") or "").strip() or "Other"
-        key = (e.get("title"), e.get("track"))
-        by_cat.setdefault(cat, {}).setdefault(key, []).append(dt)
-        durations[key] = e.get("duration", "")
-    order = ["Beginner", "Intermediate", "Advanced"]
-    medals = {"Beginner": "🥉", "Intermediate": "🥈", "Advanced": "🥇"}
     lines = [tr("schedule", lang)]
     if snapshot_date := _daily_snapshot_date(now, lang):
         lines.append(snapshot_date)
-    for cat in order + [c for c in by_cat if c not in order]:
-        if cat not in by_cat:
-            continue
-        medal = medals.get(cat, "🏅")
-        lines.append(f"\n{medal} {cat} {medal}")
-        races = sorted(by_cat[cat].items(), key=lambda x: min(x[1]))
-        for idx, ((title, track), times) in enumerate(races):
-            future_times = [t for t in times if t > now]
-            times_sorted = list(dict.fromkeys(
-                t.astimezone(tz).strftime("%H:%M") for t in sorted(future_times)))
-            dur_str = f" ({format_duration(durations.get((title, track), ''))})" if durations.get((title, track)) else ""
-            lines.append(f"• {title} — {track}{dur_str}")
-            if future_times:
-                lines.append(f"⏰ {', '.join(times_sorted)} ({label})")
-            if idx < len(races) - 1:
-                lines.append("")
-        lines.append("")
+    lines.append(format_schedule_body(events, now, tz, label))
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📤 " + ("Поделиться" if lang == "ru" else "Поділитися" if lang == "uk" else "Share"), switch_inline_query="")],
         [InlineKeyboardButton(text="🔄 " + ("Обновить" if lang == "ru" else "Оновити" if lang == "uk" else "Refresh"), callback_data="schedule:refresh")],
     ])
     await msg.answer("\n".join(lines), reply_markup=kb)
-
-
-@dp.message(Command("export"))
-async def cmd_export(msg: types.Message):
-    now = datetime.now(timezone.utc)
-    lines = [
-        "BEGIN:VCALENDAR",
-        "VERSION:2.0",
-        "PRODID:-//LMU Bot//EN",
-        "CALSCALE:GREGORIAN",
-    ]
-    for e in load_events():
-        dt = parse_dt(e["start_utc"])
-        if dt <= now:
-            continue
-        dur_str = e.get("duration", "")
-        mins = parse_duration_minutes(dur_str)
-        end = dt + timedelta(minutes=mins)
-        lines.append("BEGIN:VEVENT")
-        lines.append(f"UID:{e['id']}@lmu-bot")
-        lines.append(f"DTSTAMP:{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
-        lines.append(f"DTSTART:{dt.strftime('%Y%m%dT%H%M%SZ')}")
-        lines.append(f"DTEND:{end.strftime('%Y%m%dT%H%M%SZ')}")
-        lines.append(f"SUMMARY:{e['title']} - {e['track']}")
-        lines.append(f"DESCRIPTION:Class: {e['class']}\\nDuration: {dur_str}")
-        lines.append("STATUS:CONFIRMED")
-        lines.append("END:VEVENT")
-    lines.append("END:VCALENDAR")
-    content = "\n".join(lines)
-    file = BufferedInputFile(content.encode("utf-8"), filename="lmu_schedule.ics")
-    await msg.answer_document(
-        file,
-        caption="📅 Расписание гонок LMU (.ics)\n\nСкачайте файл и импортируйте в Google/Apple Calendar."
-    )
 
 
 @dp.callback_query(F.data == "schedule:refresh")
@@ -2930,6 +3034,7 @@ async def cb_admin_refresh(callback: types.CallbackQuery):
 async def cb_admin_broadcast(callback: types.CallbackQuery):
     if not _admin_authorized(callback):
         return
+    await callback.answer()
     lang = await _safe_admin_lang(callback.from_user.id)
     await _safe_edit_text(
         callback.message,
@@ -2938,7 +3043,6 @@ async def cb_admin_broadcast(callback: types.CallbackQuery):
         "📢 Enter command:\n/broadcast <message text>",
         reply_markup=_admin_section_keyboard("admin:panel", lang),
     )
-    await callback.answer()
 
 
 @dp.callback_query(F.data == "admin:health")
@@ -3001,6 +3105,13 @@ async def handle_text(msg: types.Message):
                                  else "✅ Thanks! Feedback sent."))
 
 
+def _inline_id(event_id: str) -> str:
+    raw = str(event_id)
+    if len(raw.encode("utf-8")) <= 64:
+        return raw
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 @dp.inline_query()
 async def inline_query_handler(inline_query: types.InlineQuery):
     query = (inline_query.query or "").strip().lower()
@@ -3019,7 +3130,7 @@ async def inline_query_handler(inline_query: types.InlineQuery):
             f"Длительность: {format_duration(e.get('duration', ''))}"
         )
         results.append(InlineQueryResultArticle(
-            id=e["id"],
+            id=_inline_id(e["id"]),
             title=e["title"],
             description=f"{e['track']} | {e['class']} | {e['start_utc']}",
             input_message_content=InputTextMessageContent(message_text=text),
@@ -3031,6 +3142,9 @@ async def inline_query_handler(inline_query: types.InlineQuery):
 async def cmd_broadcast(msg: types.Message):
     if not _is_admin_sender(msg):
         return
+    if _mass_send_disabled():
+        await msg.answer("Массовые отправки отключены")
+        return
     args = (msg.text or "").split(maxsplit=1)
     if len(args) < 2:
         await msg.answer("Использование: /broadcast <текст>")
@@ -3040,6 +3154,10 @@ async def cmd_broadcast(msg: types.Message):
 
 
 async def _broadcast(text, reply):
+    # The action may have been queued before DISABLE_AUTO_DIGEST was enabled.
+    if _mass_send_disabled():
+        await reply("Массовые отправки отключены")
+        return
     await reply("🔄 Начинаю рассылку...")
     subs = await all_subscribers(only_daily=True)
     count = 0
@@ -3054,6 +3172,22 @@ async def _broadcast(text, reply):
             failed += 1
             logger.warning("broadcast subscription check failed: %s", type(exc).__name__)
             continue
+        # Final admission check after the pause and every earlier await.
+        if _mass_send_disabled() or _shutting_down:
+            await reply("Рассылка остановлена")
+            return
+        try:
+            if not await is_subscribed(chat_id):
+                continue
+        except Exception as exc:
+            failed += 1
+            logger.warning("broadcast subscription check failed: %s", type(exc).__name__)
+            continue
+        # No await between this check and the network call: a stop or a
+        # deployment switch observed during the last SQL check must win.
+        if _mass_send_disabled() or _shutting_down:
+            await reply("Рассылка остановлена")
+            return
         try:
             await bot.send_message(chat_id, text)
             count += 1
@@ -3110,6 +3244,7 @@ class SendResult(Enum):
     OK = "ok"
     LOCAL = "local"
     SYSTEM = "system"
+    SERVICE_FAILURE = "service_failure"
     FLOOD_STOP = "flood_stop"
 
 
@@ -3141,6 +3276,13 @@ async def safe_send(chat_id: int, text: str, *, retries: int = 2) -> SendResult:
         except TelegramMigrateToChat as exc:
             logger.warning("chat %s migrated to %s; manual action required", chat_id, exc.migrate_to_chat_id)
             return SendResult.LOCAL
+        except TelegramUnauthorizedError as exc:
+            logger.error("telegram unauthorized (service failure): %s", type(exc).__name__)
+            return SendResult.SERVICE_FAILURE
+        except ClientDecodeError as exc:
+            # Delivery may already have happened: never retry this chat.
+            logger.error("telegram response decode failed: %s", type(exc).__name__)
+            return SendResult.SERVICE_FAILURE
         except TelegramNetworkError as exc:
             if attempt >= retries:
                 logger.warning("network error sending to %s: %s", chat_id, type(exc).__name__)
@@ -3155,6 +3297,45 @@ async def safe_send(chat_id: int, text: str, *, retries: int = 2) -> SendResult:
             logger.warning("unclassified Telegram error: %s", type(exc).__name__)
             return SendResult.LOCAL
     return SendResult.LOCAL
+
+
+async def _weekly_send_admission(chat_id, key, attempt_id, job_id, job_attempt,
+                                 window, *, snapshot_id=None):
+    """Last-moment gate after claim/pauses; returns a denial reason or None."""
+    if _shutting_down:
+        return "shutting_down"
+    if _mass_send_disabled():
+        return "mass_send_disabled"
+    async with DB_POOL.acquire() as conn:
+        now = await _db_now(conn)
+        row = await conn.fetchrow(
+            """
+            SELECT w.manual_hold, w.send_completed_at, w.snapshot_id,
+                   r.status, r.lease_until,
+                   EXISTS (SELECT 1 FROM subscribers s
+                            WHERE s.chat_id=r.chat_id AND s.daily=1) AS subscribed,
+                   EXISTS (SELECT 1 FROM lmu_job j
+                            WHERE j.job_id=$3 AND j.attempt_id=$4
+                              AND j.state='running' AND j.lease_until>$6) AS job_owned
+              FROM lmu_week_recipient r
+              JOIN lmu_week_state w ON w.week_key=r.week_key
+             WHERE r.week_key=$1 AND r.chat_id=$2 AND r.attempt_id=$5
+            """,
+            key, chat_id, job_id, job_attempt, attempt_id, now,
+        )
+    if row is None or row["status"] != "sending":
+        return "claim_lost"
+    if not row["subscribed"]:
+        return "unsubscribed"
+    if row["manual_hold"] or row["send_completed_at"]:
+        return "week_held"
+    if not in_window(now, window):
+        return "window_closed"
+    if not row["job_owned"] or row["lease_until"] is None or row["lease_until"] <= now:
+        return "lease_lost"
+    if snapshot_id is not None and str(row["snapshot_id"]) != str(snapshot_id):
+        return "version_changed"
+    return None
 
 
 async def _digest_rows(week_key):
@@ -3191,6 +3372,12 @@ async def send_weekly_message(chat_id, text):
         if _is_permanent_send_error(exc):
             return "skipped", "permanent_bad_request", None
         return "failed", "bad_request", None
+    except TelegramUnauthorizedError as exc:
+        # Service-wide refusal: not this chat's fault, do not condemn recipients.
+        return "system", "unauthorized", None
+    except ClientDecodeError as exc:
+        # The reply is unreadable, so delivery may already have happened.
+        return "uncertain", "client_decode_error", None
     except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError) as exc:
         # Telegram мог принять сообщение до ошибки — повтор запрещён.
         return "uncertain", _safe_error(exc), None
@@ -3198,11 +3385,46 @@ async def send_weekly_message(chat_id, text):
         return "failed", _safe_error(exc), None
     except asyncio.CancelledError:
         raise
-    except Exception as exc:
+
+
+async def send_weekly_document(chat_id, text, lang=None):
+    """Отправка полного расписания документом (один сетевой вызов)."""
+    try:
+        file = BufferedInputFile(text.encode("utf-8"), filename="lmu_schedule.txt")
+        await bot.send_document(chat_id, file, caption=tr("weekly_title", lang or "ru"))
+        return "sent", None, None
+    except TelegramRetryAfter as exc:
+        return "deferred", "retry_after", int(exc.retry_after)
+    except TelegramForbiddenError:
+        return "skipped", "forbidden", None
+    except TelegramBadRequest as exc:
+        if _is_permanent_send_error(exc):
+            return "skipped", "permanent_bad_request", None
+        return "failed", "bad_request", None
+    except TelegramUnauthorizedError as exc:
+        return "system", "unauthorized", None
+    except ClientDecodeError as exc:
+        return "uncertain", "client_decode_error", None
+    except (TelegramNetworkError, TelegramServerError, asyncio.TimeoutError) as exc:
         return "uncertain", _safe_error(exc), None
+    except TelegramAPIError as exc:
+        return "failed", _safe_error(exc), None
+    except asyncio.CancelledError:
+        raise
+
+
+async def send_weekly_payload(chat_id, text, lang=None):
+    # Telegram measures sendMessage text in characters (not UTF-8 bytes).
+    if len(text) <= 4096:
+        return await send_weekly_message(chat_id, text)
+    # One document carries the whole schedule: never truncate races silently.
+    return await send_weekly_document(chat_id, text, lang)
 
 
 async def _persistent_digest(key, job_id=None):
+    if _mass_send_disabled():
+        logger.info("persistent digest skipped: mass send disabled")
+        return
     job_id = job_id or f"weekly_digest:{key}"
     async with DB_POOL.acquire() as conn:
         job = await conn.fetchrow("SELECT * FROM lmu_job WHERE job_id=$1 AND week_key=$2", job_id, key)
@@ -3251,11 +3473,10 @@ async def _persistent_digest(key, job_id=None):
                 continue
             tz, label = resolve_timezone(tz_name or "UTC", off or 0)
             lines = [tr("weekly_title", lang or "ru")]
-            for dt, e in events[:40]:
-                local = dt.astimezone(tz)
-                lines.append(
-                    f"• {local.strftime('%d.%m %H:%M')} ({label}) — "
-                    f"{e['title']} ({e['track']}) [{e['class']}]")
+            # Only events from the approved week snapshot reach this formatter.
+            lines.append(format_schedule_body(
+                [e for _dt, e in events], now, tz, label))
+            text = "\n".join(lines)
             attempt_id = str(uuid.uuid4())
             if not await claim_recipient(key, chat_id, attempt_id, job_id, job_attempt,
                                          *window, manual, snapshot_id=snapshot_id):
@@ -3267,7 +3488,45 @@ async def _persistent_digest(key, job_id=None):
                 renewed = await _renew_recipient(key, chat_id, attempt_id, job=(job_id, job_attempt))
                 if not renewed or lost.is_set() or recipient_lost.is_set() or _shutting_down:
                     return
-                status, error_code, retry_after = await send_weekly_message(chat_id, "\n".join(lines))
+                # Proactive pacing: do not wait for the first 429 from Telegram.
+                await REAL_SLEEP(WEEKLY_SEND_PAUSE_SECONDS)
+                denial = await _weekly_send_admission(
+                    chat_id, key, attempt_id, job_id, job_attempt, window,
+                    snapshot_id=snapshot_id,
+                )
+                if denial:
+                    # Nothing was sent: keep the claim recoverable without a resend.
+                    if denial in ("unsubscribed", "claim_lost", "version_changed"):
+                        await finish_recipient(key, chat_id, attempt_id, "skipped", denial)
+                        continue
+                    await finish_recipient(
+                        key, chat_id, attempt_id, "deferred", denial,
+                        now + timedelta(minutes=WEEKLY_RETRY_MINUTES),
+                    )
+                    return
+                # Last DB await has completed; re-read the flags before the
+                # network call with no intervening await.
+                if _shutting_down or _mass_send_disabled():
+                    await finish_recipient(
+                        key, chat_id, attempt_id, "deferred", "stopped",
+                        now + timedelta(minutes=WEEKLY_RETRY_MINUTES),
+                    )
+                    return
+                status, error_code, retry_after = await send_weekly_payload(chat_id, text, lang or "ru")
+                if status == "system":
+                    # Global Telegram refusal: do not spend this recipient's
+                    # personal attempts; it stays claimable after recovery.
+                    await record_system_failure(key, now)
+                    await release_recipient_after_service_failure(
+                        key, chat_id, attempt_id)
+                    break
+                if status == "uncertain" and error_code == "client_decode_error":
+                    # One ambiguous answer is already one delivery attempt: no replay.
+                    failures = await finish_recipient(
+                        key, chat_id, attempt_id, "uncertain", error_code)
+                    if failures is None:
+                        return
+                    break
                 retry_at = None
                 if status == "deferred":
                     async with DB_POOL.acquire() as conn:
@@ -3296,6 +3555,9 @@ async def _persistent_digest(key, job_id=None):
 async def weekly_digest(result=None, attempt=1, *, key=None):
     """Единственный безопасный путь рассылки; повтор до отправки через общий цикл."""
     global _weekly_dispatch_week
+    if _mass_send_disabled():
+        logger.info("weekly digest skipped: mass send disabled")
+        return
     if DB_POOL is not None:
         await _persistent_digest(key or week_key(datetime.now(timezone.utc)))
         return
@@ -3370,28 +3632,50 @@ async def weekly_digest(result=None, attempt=1, *, key=None):
                 tz, label = resolve_timezone(tz_name or "UTC", off)
                 lang = lang or "ru"
                 lines = [tr("weekly_title", lang)]
-                for dt, e in events[:40]:
-                    local = dt.astimezone(tz)
-                    lines.append(f"• {local.strftime('%d.%m %H:%M')} ({label}) — {e['title']} ({e['track']}) [{e['class']}]")
+                # DB-less path still uses the very same verified snapshot.
+                lines.append(format_schedule_body(
+                    [e for _dt, e in events], now, tz, label))
                 text = "\n".join(lines)
-                result_send = await safe_send(chat_id, text)
+                # Proactive pacing and final guards right before Telegram.
+                await REAL_SLEEP(WEEKLY_SEND_PAUSE_SECONDS)
+                current = datetime.now(timezone.utc)
+                if (_mass_send_disabled() or _shutting_down
+                        or current > window_end or current < allow_at):
+                    return
+                # The same strict-once sender as the PostgreSQL path: a long
+                # schedule goes out as one full document, never truncated.
+                status, error_code, _retry_after = await send_weekly_payload(
+                    chat_id, text, lang)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.warning("digest failed for chat %s", chat_id)
-                result_send = SendResult.LOCAL
+            except Exception as exc:
+                logger.warning("digest failed for chat %s: %s", chat_id, _safe_error(exc))
+                status, error_code = "failed", _safe_error(exc)
 
-            if result_send is SendResult.FLOOD_STOP:
-                logger.warning("digest flood stop; unprocessed=%d", len(active) - index - 1)
+            if status == "deferred":
+                logger.warning("digest flood wait; unprocessed=%d", len(active) - index - 1)
                 break
-            if result_send is not SendResult.SYSTEM:
+            if status == "system" or (status == "uncertain" and error_code == "client_decode_error"):
+                # Service-wide refusal or an unreadable reply: stop the cohort.
+                logger.error("digest aborted on %s (%s); unprocessed=%d",
+                             status, error_code, len(active) - index - 1)
+                break
+            if status == "skipped":
+                if error_code in ("forbidden", "permanent_bad_request"):
+                    try:
+                        await unsubscribe(chat_id)
+                    except Exception as exc:
+                        logger.warning("unsubscribe failed: %s", _safe_error(exc))
                 consecutive_failures = 0
-            else:
+            elif status == "uncertain":
+                # Delivery may already have happened: never replay this chat,
+                # but keep the cohort breaker for the remaining recipients.
                 consecutive_failures += 1
                 if consecutive_failures >= 10:
                     logger.error("digest aborted; unprocessed=%d", len(active) - index - 1)
                     break
-            await asyncio.sleep(0.05)
+            else:
+                consecutive_failures = 0
 
 
 # ---------- Stage 3 admin control and reconciliation ----------
@@ -3694,7 +3978,7 @@ async def _reconcile_week(key, applied):
                     """, key, "completed" if closed else "abandoned", closed or now >= manual_end,
                 )
             eligible = applied is not None and _week_start(key).date() >= applied.date()
-            if eligible and not closed and in_window(now, (prepare_at, auto_end)):
+            if (not _mass_send_disabled()) and eligible and not closed and in_window(now, (prepare_at, auto_end)):
                 await _ensure_week_row(conn, key)
                 if row and row["snapshot_id"]:
                     await _insert_job(conn, f"weekly_digest:{key}", "weekly_digest", key,
@@ -3713,6 +3997,9 @@ async def _reconcile_week(key, applied):
 
 async def _run_due_job(kind, key, job_id, payload):
     if _shutting_down:
+        return
+    if kind in ("weekly_cycle", "weekly_digest", "digest_resume") and _mass_send_disabled():
+        logger.info("due job %s skipped: mass send disabled", kind)
         return
     if kind == "daily_update":
         await _run_daily_retry(payload["date"])
@@ -3757,6 +4044,8 @@ async def reconcile():
             """
         )
     for row in rows:
+        if _mass_send_disabled() and row["kind"] in ("weekly_cycle", "weekly_digest", "digest_resume"):
+            continue
         scheduler.add_job(
             _run_due_job, "date", id=f"due:{row['job_id']}", replace_existing=True,
             args=(row["kind"], row["week_key"], row["job_id"], _json(row["payload"])),
@@ -3786,6 +4075,9 @@ async def cb_admin_digest_resume(callback: types.CallbackQuery):
 
 async def _queue_manual_digest(callback, mode):
     if not _admin_authorized(callback):
+        return
+    if _mass_send_disabled():
+        await _try_telegram_reply(callback.answer, "Массовые отправки отключены", show_alert=True)
         return
     key = manual_cycle_key(datetime.now(timezone.utc))
     token = callback.data.split(":", 2)[2]
@@ -3838,6 +4130,10 @@ async def _manual_offer_locked(conn, key, row, now):
 
 
 async def _run_manual_digest(mode, payload, reply):
+    # A confirmation token can outlive the deployment switch; re-check at run time.
+    if _mass_send_disabled():
+        await reply("Массовые отправки отключены")
+        return
     key = payload["week_key"]
     snapshot_id = _snapshot_token(payload["snapshot_id"])
     window = manual_send_window(key)
@@ -3913,10 +4209,11 @@ def _admin_panel_keyboard(lang):
 
 def _admin_section_keyboard(section, lang):
     ru = lang == "ru"
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=("🔄 Обновить" if ru else "🔄 Refresh"), callback_data=section)],
-        [InlineKeyboardButton(text=("⬅️ Назад" if ru else "⬅️ Back"), callback_data="admin:panel")],
-    ])
+    rows = []
+    if section != "admin:panel":
+        rows.append([InlineKeyboardButton(text=("🔄 Обновить" if ru else "🔄 Refresh"), callback_data=section)])
+    rows.append([InlineKeyboardButton(text=("⬅️ Назад" if ru else "⬅️ Back"), callback_data="admin:panel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _pct(num, den):
@@ -3939,23 +4236,48 @@ async def _admin_users_metrics():
         return None
     try:
         async with DB_POOL.acquire() as conn:
-            users = await conn.fetchval("SELECT COUNT(*) FROM users") or 0
-            subscribers = await conn.fetchval("SELECT COUNT(*) FROM subscribers WHERE daily = 1") or 0
-            active_1d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= NOW() - INTERVAL '1 day'") or 0
-            active_7d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= NOW() - INTERVAL '7 days'") or 0
-            active_30d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE last_seen >= NOW() - INTERVAL '30 days'") or 0
-            new_7d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE first_seen >= NOW() - INTERVAL '7 days'") or 0
-            new_30d = await conn.fetchval("SELECT COUNT(*) FROM users WHERE first_seen >= NOW() - INTERVAL '30 days'") or 0
-            langs = await conn.fetch("SELECT COALESCE(lang, 'ru') AS lang, COUNT(*) AS n FROM subscribers GROUP BY 1 ORDER BY n DESC")
+            # One statement = one snapshot: numerator and denominator cannot
+            # come from different moments while subscriptions change.
+            row = await conn.fetchrow(
+                """
+                WITH all_chats AS (
+                    SELECT chat_id FROM users
+                    UNION
+                    SELECT chat_id FROM subscribers
+                )
+                SELECT
+                    (SELECT COUNT(*) FROM all_chats) AS users,
+                    (SELECT COUNT(DISTINCT chat_id) FROM subscribers
+                      WHERE daily = 1) AS subscribers,
+                    (SELECT COUNT(*) FROM users
+                      WHERE last_seen >= NOW() - INTERVAL '1 day') AS active_1d,
+                    (SELECT COUNT(*) FROM users
+                      WHERE last_seen >= NOW() - INTERVAL '7 days') AS active_7d,
+                    (SELECT COUNT(*) FROM users
+                      WHERE last_seen >= NOW() - INTERVAL '30 days') AS active_30d,
+                    (SELECT COUNT(*) FROM users
+                      WHERE first_seen >= NOW() - INTERVAL '7 days') AS new_7d,
+                    (SELECT COUNT(*) FROM users
+                      WHERE first_seen >= NOW() - INTERVAL '30 days') AS new_30d,
+                    (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+                                'lang', t.lang, 'n', t.n)), '[]'::jsonb)
+                       FROM (SELECT COALESCE(lang, 'ru') AS lang, COUNT(*) AS n
+                               FROM subscribers GROUP BY 1) t) AS langs
+                """
+            )
+        langs = sorted(
+            ((item["lang"], item["n"]) for item in json.loads(row["langs"] or "[]")),
+            key=lambda item: (-item[1], item[0]),
+        )
         return {
-            "users": users,
-            "subscribers": subscribers,
-            "active_1d": active_1d,
-            "active_7d": active_7d,
-            "active_30d": active_30d,
-            "new_7d": new_7d,
-            "new_30d": new_30d,
-            "langs": [(r["lang"], r["n"]) for r in langs],
+            "users": row["users"] or 0,
+            "subscribers": row["subscribers"] or 0,
+            "active_1d": row["active_1d"] or 0,
+            "active_7d": row["active_7d"] or 0,
+            "active_30d": row["active_30d"] or 0,
+            "new_7d": row["new_7d"] or 0,
+            "new_30d": row["new_30d"] or 0,
+            "langs": langs,
         }
     except Exception:
         return None
@@ -3984,17 +4306,38 @@ async def _admin_digest_metrics():
     if DB_POOL is None:
         return None
     now = datetime.now(timezone.utc)
+    # Until Tuesday 10:00 UTC the manual/control cycle still belongs to the
+    # previous week; use the same key for the panel, history and DB gate.
     current_week = manual_cycle_key(now)
-    history_limit_week = racing_week_start(now).date().isoformat()
     try:
         async with DB_POOL.acquire() as conn:
             row = await conn.fetchrow("SELECT * FROM lmu_week_state WHERE week_key = $1", current_week)
             status_rows = await conn.fetch("SELECT status, COUNT(*) AS n FROM lmu_week_recipient WHERE week_key = $1 GROUP BY status", current_week)
             history_rows = await conn.fetch(
-                "SELECT week_key, send_started_at, send_completed_at FROM lmu_week_state WHERE week_key <= $1 ORDER BY week_key DESC LIMIT 10",
-                history_limit_week,
+                """
+                SELECT w.week_key, w.send_started_at, w.send_completed_at
+                  FROM lmu_week_state w
+                 WHERE w.week_key <= $1
+                   AND (
+                        w.send_started_at IS NOT NULL
+                     OR w.send_completed_at IS NOT NULL
+                     OR w.snapshot_id IS NOT NULL
+                     OR w.confirmed_at IS NOT NULL
+                     OR w.recipients_frozen_at IS NOT NULL
+                     OR w.attempt_count > 0
+                     OR w.next_retry_at IS NOT NULL
+                     OR EXISTS (SELECT 1 FROM lmu_job j
+                                 WHERE j.week_key = w.week_key AND j.kind <> 'daily_update')
+                     OR EXISTS (SELECT 1 FROM lmu_week_recipient r WHERE r.week_key = w.week_key)
+                   )
+                 ORDER BY w.week_key DESC LIMIT 10
+                """,
+                current_week,
             )
             all_status_rows = await conn.fetch("SELECT week_key, status, COUNT(*) AS n FROM lmu_week_recipient GROUP BY week_key, status")
+            # The same gate the sending path uses: committed control with a
+            # trusted signature/time, no manual hold and no completed cycle.
+            control = await _trusted_control(conn, current_week, row)
         counts = {s: 0 for s in ("pending", "sending", "sent", "deferred", "failed", "uncertain", "skipped")}
         for r in status_rows:
             if r["status"] in counts:
@@ -4010,12 +4353,14 @@ async def _admin_digest_metrics():
             hrecipients = sum(hc.values())
             hsent = hc.get("sent", 0)
             history.append((wk, hrecipients, hsent, hr["send_started_at"], hr["send_completed_at"]))
+        gate_ok = bool(control and not (row and (row["manual_hold"] or row["send_completed_at"])))
         return {
             "week_key": current_week,
             "row": row,
             "counts": counts,
             "recipients": recipients,
             "history": history,
+            "gate_ok": gate_ok,
         }
     except Exception:
         return None
@@ -4051,9 +4396,15 @@ def _admin_digest_text(lang, m):
             status = "✅" if completed else ("⏳" if started else "—")
             lines.append(f"{status} {wk}: {hsent}/{hrecipients} ({_pct(hsent, hrecipients)})")
     row = m["row"]
+    lines.extend([
+        "",
+        f"{'Готовность' if ru else 'Ready'}: "
+        + ("✅" if m.get("gate_ok") else "⛔"),
+    ])
     if row is not None:
         lines.extend([
-            "",
+            f"{'Удержание' if ru else 'Manual hold'}: "
+            + ("✅" if row.get("manual_hold") else "—"),
             f"{'Подтверждение' if ru else 'Confirmation'}: {row.get('control_state', 'Нет данных')}",
             f"{'Подтверждено' if ru else 'Confirmed at'}: {_fmt_dt(row.get('confirmed_at'))}",
         ])
@@ -4360,19 +4711,22 @@ async def healthz(request):
     db_ready = False
     if DB_POOL is not None:
         try:
-            async with DB_POOL.acquire() as conn:
-                await conn.fetchval("SELECT 1")
+            async with asyncio.timeout(2):
+                async with DB_POOL.acquire() as conn:
+                    await conn.fetchval("SELECT 1")
             db_ready = True
         except Exception:
             db_ready = False
+    ready = db_ready and scheduler.running and not _shutting_down
+    status_code = 200 if ready else 503
     return web.json_response({
-        "status": "shutting_down" if _shutting_down else ("ok" if db_ready else "degraded"),
+        "status": "shutting_down" if _shutting_down else ("ok" if ready else "degraded"),
         "db_ready": db_ready,
         "scheduler_running": scheduler.running,
         "shutting_down": _shutting_down,
         "last_update_at": _last_rc_update.isoformat() if _last_rc_update else None,
         "uptime_seconds": round(time.monotonic() - _boot_monotonic, 1),
-    })
+    }, status=status_code)
 
 
 REFRESH_MIN_INTERVAL_SECONDS = 60
@@ -4406,7 +4760,12 @@ async def refresh_endpoint(request):
     _refresh_in_progress = True
     try:
         result = await update_rc_cache(force=True, reason="http")
-        return web.json_response({"updated": result.count})
+        ok = result is not None and result.outcome == UpdateOutcome.SUCCESS.value
+        payload = {"updated": result.count if result is not None else 0,
+                   "status": "ok" if ok else "failed"}
+        if result is not None and result.error:
+            payload["error"] = result.error
+        return web.json_response(payload, status=200 if ok else 503)
     finally:
         _refresh_in_progress = False
 
@@ -4438,113 +4797,398 @@ async def metrics(request):
     return web.json_response(data)
 
 
-async def shutdown():
-    """Graceful shutdown: state -> planning -> HTTP -> tasks -> Telegram -> DB."""
-    global _shutting_down, DB_POOL
+def _request_stop(*_args):
+    """Single stop entry point for signals and shutdown: one deadline, one event."""
+    global _shutting_down, _shutdown_deadline, _stop_event
     _shutting_down = True
-    deadline = time.monotonic() + 25
+    if _shutdown_deadline is None:
+        _shutdown_deadline = time.monotonic() + SHUTDOWN_BUDGET_SECONDS
+    setter = getattr(_stop_event, "set", None)
+    if callable(setter):
+        setter()
+
+
+def _remaining(deadline):
+    return max(0.0, deadline - time.monotonic())
+
+
+def _consume_task_result(task):
+    """Retrieve a best-effort cancelled task's result to avoid warnings."""
+    try:
+        if not task.cancelled():
+            task.exception()
+    except Exception:
+        pass
+
+
+async def _await_within(awaitable, timeout, label):
+    """Await an awaitable under a hard bound from the shared shutdown budget.
+
+    asyncio.wait_for() cancels its inner task on timeout and then waits for
+    that task to finish. A cleanup coroutine that suppresses CancelledError
+    therefore extends the wait past the deadline. asyncio.wait() returns when
+    the bound expires: the inner task is cancelled once but never awaited
+    again, so a stubborn cleanup cannot stretch the single shutdown budget.
+    TimeoutError is raised on expiry to preserve the wait_for() contract that
+    the shutdown callers rely on.
+    """
+    if timeout is None or timeout <= 0:
+        raise TimeoutError("%s: shutdown budget exhausted" % label)
+    task = REAL_ENSURE_FUTURE(awaitable)
+    try:
+        _done, pending = await REAL_WAIT({task}, timeout=timeout)
+    except REAL_CANCELLED_ERROR:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(_consume_task_result)
+        raise
+    if pending:
+        task.cancel()
+        task.add_done_callback(_consume_task_result)
+        raise TimeoutError("%s: shutdown budget exhausted" % label)
+    return task.result()
+
+
+class _StartupStopped(Exception):
+    """A startup stage was interrupted by a stop signal, not a startup failure."""
+
+
+async def _await_cancellation(*awaitables):
+    """Drain cancelled awaitables, but never past the shared shutdown budget.
+
+    asyncio.wait() returns at the deadline instead of waiting for the rest of
+    the cancellation, which wait_for(gather(...)) would do after a timeout.
+    """
+    left = _remaining(_shutdown_deadline) if _shutdown_deadline else SHUTDOWN_BUDGET_SECONDS
+    if left <= 0 or not awaitables:
+        return
+    try:
+        await REAL_WAIT(awaitables, timeout=left)
+    except TimeoutError:
+        pass
+
+
+async def _startup_stage(awaitable):
+    """Await a startup stage, but cancel it as soon as a stop is requested."""
+    wait = getattr(_stop_event, "wait", None)
+    if not callable(wait):
+        return await awaitable
+    task = REAL_ENSURE_FUTURE(awaitable)
+    waiter = REAL_ENSURE_FUTURE(wait())
+    try:
+        done, _ = await REAL_WAIT({task, waiter}, return_when=REAL_FIRST_COMPLETED)
+    except REAL_CANCELLED_ERROR:
+        waiter.cancel()
+        if not task.done():
+            task.cancel()
+        await _await_cancellation(task, waiter)
+        raise
+    waiter.cancel()
+    if waiter in done and _shutting_down and task not in done:
+        task.cancel()
+        await _await_cancellation(task, waiter)
+        raise _StartupStopped()
+    if not waiter.done():
+        await _await_cancellation(waiter)
+    return await task
+
+
+async def _wait_for_tasks(deadline):
+    """Give active tasks a bounded grace period, then cancel the remainder."""
+    tasks = [t for t in REAL_ALL_TASKS() if t is not REAL_CURRENT_TASK()]
+    if not tasks:
+        return
+    grace = min(SHUTDOWN_GRACE_SECONDS, _remaining(deadline))
+    if grace > 0:
+        try:
+            done, pending = await REAL_WAIT(tasks, timeout=grace)
+            if not pending:
+                return
+        except REAL_CANCELLED_ERROR:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            raise
+    else:
+        pending = list(tasks)
+    pending = [task for task in pending if not task.done()]
+    for task in pending:
+        task.cancel()
+    if not pending:
+        return
+    # A task may suppress CancelledError. Give it the rest of the budget once,
+    # then stop waiting regardless of whether it actually finished.
+    left = _remaining(deadline)
+    if left <= 0:
+        logger.warning("shutdown timeout: %s tasks still pending", len(pending))
+        return
+    try:
+        _done, still_pending = await REAL_WAIT(pending, timeout=left)
+    except REAL_CANCELLED_ERROR:
+        raise
+    if still_pending:
+        logger.warning("shutdown timeout: %s tasks still pending", len(still_pending))
+
+
+async def _finalize_tasks(tasks, timeout):
+    """Bound finalization of leftover tasks; never wait unbounded.
+
+    ``asyncio.run()`` finalizes by cancelling leftover tasks and gathering them
+    without any deadline, which can wait unbounded after the shutdown budget is
+    exhausted. The finalization here is bounded by ``timeout`` instead.
+    """
+    pending = [t for t in REAL_ALL_TASKS() if t is not REAL_CURRENT_TASK() and not t.done()]
+    if not pending or timeout is None or timeout <= 0:
+        return
+    for task in pending:
+        task.cancel()
+    try:
+        await REAL_WAIT(pending, timeout=timeout)
+    except REAL_CANCELLED_ERROR:
+        raise
+    for task in pending:
+        if not task.done():
+            logger.warning("finalization: task %s still pending after bound", task)
+
+
+async def _bot_main():
+    """Run main() and bound finalization of leftover tasks by the shutdown budget.
+
+    Never adds SHUTDOWN_GRACE_SECONDS on top of the exhausted shared budget:
+    the remaining time is the only allowed finalization window.
+    """
+    try:
+        await main()
+    finally:
+        tasks = [t for t in REAL_ALL_TASKS() if t is not REAL_CURRENT_TASK() and not t.done()]
+        if tasks:
+            deadline = _shutdown_deadline if _shutdown_deadline is not None else time.monotonic() + SHUTDOWN_BUDGET_SECONDS
+            await _finalize_tasks(tasks, _remaining(deadline))
+
+
+async def shutdown():
+    """Graceful shutdown inside one budget:
+
+    scheduler -> HTTP -> tasks (grace, then cancel) -> Telegram -> PostgreSQL.
+    PostgreSQL is terminated when its close cannot finish inside the budget.
+    """
+    global DB_POOL, _app_runner
+    _request_stop()
+    deadline = _shutdown_deadline
+    cancelled = False
+    # pause() stops new jobs without cancelling coroutine jobs that are already
+    # running. shutdown(wait=False) is deferred until after the task grace below.
+    try:
+        pause = getattr(scheduler, "pause", None)
+        if callable(pause):
+            pause()
+    except Exception as exc:
+        logger.warning("scheduler pause: %s", _safe_error(exc))
+    runner, _app_runner = _app_runner, None
+    if runner is not None:
+        try:
+            left = _remaining(deadline)
+            if left > 0:
+                await _await_within(runner.cleanup(), left, "http cleanup")
+            else:
+                logger.warning("http cleanup skipped: shutdown budget exhausted")
+        except Exception as exc:
+            logger.warning("http cleanup: %s", _safe_error(exc))
+    try:
+        await _wait_for_tasks(deadline)
+    except REAL_CANCELLED_ERROR:
+        cancelled = True
     try:
         scheduler.shutdown(wait=False)
     except Exception as exc:
         logger.warning("scheduler shutdown: %s", _safe_error(exc))
-    tasks = [t for t in REAL_ALL_TASKS() if t is not REAL_CURRENT_TASK()]
-    for task in tasks:
-        task.cancel()
-    if tasks:
-        try:
-            await REAL_WAIT_FOR(REAL_GATHER(*tasks, return_exceptions=True),
-                                   timeout=max(0.1, deadline - time.monotonic()))
-        except asyncio.TimeoutError:
-            logger.warning("shutdown timeout: %s tasks still pending", len(tasks))
     try:
-        await bot.session.close()
+        left = _remaining(deadline)
+        if left > 0:
+            await _await_within(bot.session.close(), left, "telegram close")
+        else:
+            logger.warning("telegram close skipped: shutdown budget exhausted")
+    except REAL_CANCELLED_ERROR:
+        cancelled = True
     except Exception as exc:
         logger.warning("telegram session close: %s", _safe_error(exc))
-    if DB_POOL is not None:
+    pool, DB_POOL = DB_POOL, None
+    if pool is not None:
         try:
-            await asyncio.wait_for(DB_POOL.close(), timeout=max(0.1, deadline - time.monotonic()))
-        except Exception as exc:
-            logger.warning("db pool close: %s", _safe_error(exc))
-        finally:
-            DB_POOL = None
+            await _close_pool(pool, deadline)
+        except REAL_CANCELLED_ERROR:
+            cancelled = True
+    if cancelled:
+        raise REAL_CANCELLED_ERROR
 
 
 async def main():
-    global _shutting_down
+    global _shutting_down, _shutdown_deadline, _stop_event, _app_runner
     _shutting_down = False
-    validate_config()
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    stop_event = asyncio.Event()
-
-    def _request_stop(*_args):
-        global _shutting_down
-        _shutting_down = True
-        stop_event.set()
-
+    _shutdown_deadline = None
+    _stop_event = asyncio.Event()
     try:
-        loop = REAL_GET_RUNNING_LOOP()
-        loop.add_signal_handler(signal.SIGTERM, _request_stop)
-        loop.add_signal_handler(signal.SIGINT, _request_stop)
-    except (NotImplementedError, RuntimeError, ValueError):
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                signal.signal(sig, _request_stop)
-            except Exception:
-                pass
-
-    await init_db_with_retry()
-    if _shutting_down:
-        await shutdown()
-        return
-    await restore_schedule_from_db()
-
-    try:
-        await bot.delete_my_commands()
-    except Exception:
-        pass
-    await bot.set_my_commands(get_commands("ru", False))
-    asyncio.create_task(update_rc_cache(reason="startup"))
-
-    app = web.Application()
-    setup_application(app, dp, bot=bot)
-    app.router.add_post("/webhook", telegram_webhook)
-    app.router.add_get("/", health)
-    app.router.add_get("/healthz", healthz)
-    app.router.add_get("/metrics", metrics)
-    app.router.add_post("/refresh", refresh_endpoint)
-
-    runner = web.AppRunner(app)
-    await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
-    await site.start()
-
-    if WEBHOOK_URL:
-        await bot.set_webhook(
-            WEBHOOK_URL,
-            secret_token=WEBHOOK_SECRET,
-            drop_pending_updates=False,
-        )
-
-    scheduler.add_job(daily_update_job, "cron", hour=0, minute=25)
-    scheduler.add_job(weekly_cycle, "cron", day_of_week="tue",
-                      hour=WEEKLY_PREPARE_HOUR, minute=WEEKLY_PREPARE_MINUTE)
-    scheduler.add_job(cleanup_inactive, "cron", hour=3, minute=0)
-    scheduler.add_job(cleanup_admin_actions, "cron", hour=3, minute=0)
-    scheduler.add_job(reconcile, "interval", minutes=1, id="reconcile",
-                      next_run_time=datetime.now(timezone.utc))
-    scheduler.start()
-    asyncio.create_task(admin_action_worker())
-
-    try:
-        await stop_event.wait()
-    finally:
-        _shutting_down = True
+        validate_config()
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            await runner.cleanup()
-        except Exception as exc:
-            logger.warning("http cleanup: %s", _safe_error(exc))
+            loop = REAL_GET_RUNNING_LOOP()
+            loop.add_signal_handler(signal.SIGTERM, _request_stop)
+            loop.add_signal_handler(signal.SIGINT, _request_stop)
+        except (NotImplementedError, RuntimeError, ValueError):
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    signal.signal(sig, _request_stop)
+                except Exception:
+                    pass
+
+        await _startup_stage(init_db_with_retry())
+        if _shutting_down:
+            return
+        await _startup_stage(restore_schedule_from_db())
+        if _shutting_down:
+            return
+
+        try:
+            await _startup_stage(bot.delete_my_commands())
+        except _StartupStopped:
+            raise
+        except Exception:
+            pass
+        await _startup_stage(bot.set_my_commands(get_commands("ru", False)))
+        if _shutting_down:
+            return
+        asyncio.create_task(update_rc_cache(reason="startup"))
+
+        app = web.Application()
+        setup_application(app, dp, bot=bot)
+        app.router.add_post("/webhook", telegram_webhook)
+        app.router.add_get("/", health)
+        app.router.add_get("/healthz", healthz)
+        app.router.add_get("/metrics", metrics)
+        app.router.add_post("/refresh", refresh_endpoint)
+
+        runner = web.AppRunner(app)
+        await _startup_stage(runner.setup())
+        _app_runner = runner
+        site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+        await _startup_stage(site.start())
+        if _shutting_down:
+            return
+
+        if WEBHOOK_URL:
+            await _startup_stage(bot.set_webhook(
+                WEBHOOK_URL,
+                secret_token=WEBHOOK_SECRET,
+                drop_pending_updates=False,
+            ))
+        if _shutting_down:
+            return
+
+        scheduler.add_job(daily_update_job, "cron", hour=0, minute=25)
+        if os.getenv("DISABLE_AUTO_DIGEST", "").lower() not in ("1", "true", "yes"):
+            scheduler.add_job(weekly_cycle, "cron", day_of_week="tue",
+                              hour=WEEKLY_PREPARE_HOUR, minute=WEEKLY_PREPARE_MINUTE)
+        else:
+            logger.warning("DISABLE_AUTO_DIGEST is set: weekly digest cron disabled")
+        scheduler.add_job(cleanup_inactive, "cron", hour=3, minute=0)
+        scheduler.add_job(cleanup_admin_actions, "cron", hour=3, minute=0)
+        scheduler.add_job(reconcile, "interval", minutes=1, id="reconcile",
+                          next_run_time=datetime.now(timezone.utc))
+        if _shutting_down:
+            return
+        scheduler.start()
+        asyncio.create_task(admin_action_worker())
+
+        await _stop_event.wait()
+    except _StartupStopped:
+        pass
+    except (Exception, REAL_CANCELLED_ERROR) as exc:
+        if not isinstance(exc, REAL_CANCELLED_ERROR):
+            logger.exception("startup failed: %s", exc)
+        raise
+    finally:
+        _request_stop()
         await shutdown()
+
+
+async def _drain_entry(loop, tasks, deadline):
+    """Drain cancelled leftovers and async generators inside the deadline.
+
+    Each wait is bounded by the remaining shared shutdown budget, so a task
+    that suppresses CancelledError or an async generator that blocks cleanup
+    cannot push process exit past the budget.
+    """
+    left = _remaining(deadline)
+    if tasks and left > 0:
+        try:
+            await REAL_WAIT(tasks, timeout=left)
+        except REAL_CANCELLED_ERROR:
+            pass
+    left = _remaining(deadline)
+    if left > 0:
+        try:
+            await _await_within(loop.shutdown_asyncgens(), left, "shutdown_asyncgens")
+        except (REAL_CANCELLED_ERROR, TimeoutError):
+            pass
+
+
+def _run_bounded(loop, awaitable, timeout, label):
+    """Run an awaitable in ``loop`` with a hard bound, without wait_for().
+
+    Called from the synchronous entry point. asyncio.wait() returns at the
+    bound even when a cleanup coroutine suppresses CancelledError; wait_for()
+    would await that coroutine's suppressed cancellation past the budget.
+    """
+    if timeout is None or timeout <= 0:
+        return None
+    task = loop.create_task(awaitable)
+    try:
+        _done, pending = loop.run_until_complete(REAL_WAIT({task}, timeout=timeout))
+    except REAL_CANCELLED_ERROR:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(_consume_task_result)
+        return None
+    if pending:
+        task.cancel()
+        task.add_done_callback(_consume_task_result)
+        return None
+    try:
+        return task.result()
+    except (Exception, REAL_CANCELLED_ERROR) as exc:
+        logger.warning("%s failed: %s", label, _safe_error(exc))
+        return None
+
+
+def _run_entry():
+    """Run _bot_main() and bound finalization at event-loop level.
+
+    ``asyncio.run()`` finalizes by cancelling leftover tasks and gathering
+    them without any deadline; a task that suppresses CancelledError would
+    block process exit unboundedly (M-04). The entry point here cancels
+    once and waits only for the remainder of the shared shutdown budget,
+    then closes the loop so the process exits even if a task keeps
+    suppressing cancellation. No unconditional forced process termination
+    is used.
+    """
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(_bot_main())
+        finally:
+            tasks = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            if tasks:
+                for task in tasks:
+                    task.cancel()
+            deadline = _shutdown_deadline if _shutdown_deadline is not None else time.monotonic() + SHUTDOWN_BUDGET_SECONDS
+            left = _remaining(deadline)
+            if left > 0:
+                _run_bounded(loop, _drain_entry(loop, tasks, deadline), left, "entry drain")
+            loop.close()
+    finally:
+        asyncio.set_event_loop(None)
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    _run_entry()

@@ -250,7 +250,9 @@ class BroadcastRefreshTests(unittest.IsolatedAsyncioTestCase):
     async def test_broadcast_skips_unsubscribed_recipient(self):
         sent = AsyncMock()
         subs = AsyncMock(return_value=[(2,), (3,), (4,)])
-        check = AsyncMock(side_effect=[False, True, asyncpg.PostgresConnectionError("local test")])
+        # Two checks per recipient: once at loop start and once right before Telegram.
+        check = AsyncMock(side_effect=[False, True, True, True,
+                                       asyncpg.PostgresConnectionError("local test")])
         with patch.object(bot, "all_subscribers", subs), \
                 patch.object(bot, "is_subscribed", check), \
                 patch.object(bot.bot, "send_message", sent), \

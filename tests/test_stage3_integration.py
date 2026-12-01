@@ -507,11 +507,51 @@ class PostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_admin_digest_history_excludes_future_weeks(self):
         async with self.pool.acquire() as conn:
             await conn.execute("TRUNCATE lmu_week_state, lmu_week_recipient CASCADE")
-            await conn.execute("INSERT INTO lmu_week_state(week_key) VALUES ('2026-11-24'), ('2026-12-01'), ('2026-12-08')")
+            await conn.execute("INSERT INTO lmu_week_state(week_key, send_started_at, snapshot_id) VALUES ('2026-11-24', NOW(), gen_random_uuid()), ('2026-12-01', NOW(), gen_random_uuid())")
+            await conn.execute("INSERT INTO lmu_week_state(week_key) VALUES ('2026-12-08')")
         with patch.object(bot, "manual_cycle_key", return_value="2026-12-01"), \
              patch.object(bot, "racing_week_start", return_value=datetime(2026, 12, 1, tzinfo=timezone.utc)):
             metrics = await bot._admin_digest_metrics()
         self.assertEqual([h[0] for h in metrics["history"]], ["2026-12-01", "2026-11-24"])
+
+    async def test_admin_users_metrics_consistent_under_concurrent_changes(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute("TRUNCATE users, subscribers RESTART IDENTITY CASCADE")
+            await conn.execute("INSERT INTO users(chat_id) SELECT generate_series(1, 20)")
+            await conn.execute(
+                "INSERT INTO subscribers(chat_id, daily, lang) "
+                "SELECT generate_series(1, 20), 1, 'ru'")
+        stop = asyncio.Event()
+
+        async def churn():
+            index = 0
+            while not stop.is_set():
+                index += 1
+                await self.pool.execute(
+                    "UPDATE subscribers SET daily=$2 WHERE chat_id=$1",
+                    1 + (index % 20), index % 2)
+                # Change the composition, not only the daily flag: a pair of
+                # separate queries could mix these two snapshots.
+                await self.pool.execute(
+                    "INSERT INTO users(chat_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                    1000 + index)
+                await self.pool.execute(
+                    "INSERT INTO subscribers(chat_id, daily, lang) VALUES ($1, 1, 'en') "
+                    "ON CONFLICT (chat_id) DO NOTHING", 1000 + index)
+                await self.pool.execute(
+                    "DELETE FROM subscribers WHERE chat_id=$1", 2000 + index)
+                await asyncio.sleep(0)
+
+        task = asyncio.create_task(churn())
+        try:
+            for _ in range(20):
+                metrics = await bot._admin_users_metrics()
+                self.assertIsNotNone(metrics)
+                self.assertGreaterEqual(metrics["users"], 20)
+                self.assertLessEqual(metrics["subscribers"], metrics["users"])
+        finally:
+            stop.set()
+            await task
 
     async def test_admin_system_metrics_with_db(self):
         metrics = await bot._admin_system_metrics()

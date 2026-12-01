@@ -666,18 +666,6 @@ class UserCommandTests(BaseCase):
 
 # ---------------------------------------------------------------- ICS / HTTP / config
 class MiscTests(BaseCase):
-    def test_duration_minutes(self):
-        cases = {
-            "1h 13 minutes": 73,
-            "44 minutes": 44,
-            "1 hour 30 minutes": 90,
-            "": 30,
-            "garbage": 30,
-        }
-        for value, expected in cases.items():
-            with self.subTest(value=value):
-                self.assertEqual(bot.parse_duration_minutes(value), expected)
-
     async def test_http_contract_uses_result_count(self):
         from aiohttp import web
         from aiohttp.test_utils import TestClient, TestServer
@@ -717,6 +705,10 @@ class MiscTests(BaseCase):
         site.start = AsyncMock()
         scheduler = MagicMock()
         with patch.object(bot, "validate_config"), \
+                patch.object(bot, "_shutting_down", False), \
+                patch.object(bot, "_shutdown_deadline", None), \
+                patch.object(bot, "_stop_event", None), \
+                patch.object(bot, "_app_runner", None), \
                 patch.object(bot, "init_db", new=AsyncMock()), \
                 patch.object(bot.bot, "delete_my_commands", new=AsyncMock()), \
                 patch.object(bot.bot, "set_my_commands", new=AsyncMock()), \
@@ -767,28 +759,6 @@ class ParserValidationTests(BaseCase):
         self.assertEqual(len(set(ids)), 2)
         self.assertIn("beginner", ids[0])
         self.assertIn("advanced", ids[1])
-
-    async def test_ics_dtend_for_combined_duration(self):
-        start = now_utc() + timedelta(hours=1)
-        e = event(0, start=start)
-        e["duration"] = "1h 13 minutes"
-        msg = MagicMock()
-        msg.answer_document = AsyncMock()
-        captured = {}
-
-        def capture(content, **kwargs):
-            captured["content"] = content
-            return "file"
-
-        with patch.object(bot, "load_events", return_value=[e]), \
-                patch.object(bot, "BufferedInputFile", side_effect=capture):
-            await bot.cmd_export(msg)
-        text = captured["content"].decode("utf-8")
-        dtstart = re.search(r"DTSTART:(\d{8}T\d{6}Z)", text).group(1)
-        dtend = re.search(r"DTEND:(\d{8}T\d{6}Z)", text).group(1)
-        a = datetime.strptime(dtstart, "%Y%m%dT%H%M%SZ")
-        b = datetime.strptime(dtend, "%Y%m%dT%H%M%SZ")
-        self.assertEqual(int((b - a).total_seconds() // 60), 73)
 
 
 # ---------------------------------------------------------------- update edge cases

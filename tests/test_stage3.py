@@ -473,6 +473,7 @@ class ReviewFixTests(BaseCase):
              patch.object(bot, "claim_recipient", new=AsyncMock(return_value=True)), \
              patch.object(bot, "send_weekly_message", new=AsyncMock(return_value=("deferred", "retry_after", 10))), \
              patch.object(bot, "finish_recipient", return_value=0), \
+             patch.object(bot, "_weekly_send_admission", new=AsyncMock(return_value=None)), \
              patch.object(bot, "_close_processed_week", return_value=False):
             await bot._persistent_digest("2026-12-01")
             self.assertEqual(bot.finish_recipient.await_count, 1)
@@ -510,6 +511,51 @@ class AdminPanelStage4Tests(BaseCase):
         self.assertFalse(metrics["db_ready"])
         self.assertIsNone(metrics["pool_size"])
         self.assertEqual(metrics["version"], bot.APP_VERSION)
+
+    def test_admin_digest_text_uses_gate_ok_and_manual_hold(self):
+        counts = {status: 0 for status in (
+            "pending", "sending", "sent", "deferred", "failed", "uncertain", "skipped")}
+        metrics = {
+            "week_key": "2026-12-01", "counts": counts, "recipients": 0,
+            "history": [], "gate_ok": True,
+            "row": {"control_state": "missing", "confirmed_at": None, "manual_hold": True},
+        }
+        text = bot._admin_digest_text("ru", metrics)
+        self.assertIn("Готовность: ✅", text)
+        self.assertIn("Удержание: ✅", text)
+        metrics["gate_ok"] = False
+        metrics["row"]["manual_hold"] = False
+        text = bot._admin_digest_text("ru", metrics)
+        self.assertIn("Готовность: ⛔", text)
+        self.assertIn("Удержание: —", text)
+
+    async def test_admin_users_metrics_use_one_snapshot(self):
+        row = {
+            "users": 4, "subscribers": 3, "active_1d": 1, "active_7d": 2,
+            "active_30d": 3, "new_7d": 1, "new_30d": 2,
+            "langs": bot.json.dumps([
+                {"lang": "ru", "n": 2}, {"lang": "en", "n": 1}]),
+        }
+        conn = types.SimpleNamespace(
+            fetchrow=AsyncMock(return_value=row),
+            fetchval=AsyncMock(),
+            fetch=AsyncMock(),
+        )
+
+        class Acquire:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *_args):
+                return False
+
+        with patch.object(bot, "DB_POOL", types.SimpleNamespace(acquire=lambda: Acquire())):
+            metrics = await bot._admin_users_metrics()
+        conn.fetchrow.assert_awaited_once()
+        conn.fetchval.assert_not_awaited()
+        conn.fetch.assert_not_awaited()
+        self.assertEqual((metrics["users"], metrics["subscribers"]), (4, 3))
+        self.assertEqual(metrics["langs"], [("ru", 2), ("en", 1)])
 
     async def test_admin_users_text_without_data(self):
         text = bot._admin_users_text("ru", None)
