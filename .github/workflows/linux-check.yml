@@ -18,7 +18,7 @@ concurrency:
 jobs:
   linux-check:
     name: Ubuntu / Python 3.11.9 / isolated PostgreSQL
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       # Fixed test values. None of these are production credentials.
@@ -97,4 +97,4 @@ jobs:
         with:
           name: linux-check-artifacts
           path: ${{ github.workspace }}/ci-artifacts
-          if-no-files-found: warn
+          if-no-files-found: ignore

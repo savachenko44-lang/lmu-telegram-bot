@@ -12,7 +12,7 @@ Production-код, существующие тесты Stage 5C и зависи�
 
 ## Окружение
 
-- `ubuntu-latest`, `actions/setup-python@v5` с точной версией `3.11.9`.
+- `ubuntu-24.04` (на `ubuntu-latest` = 26.04 нет сборки Python 3.11.9), `actions/setup-python@v5` с точной версией `3.11.9`.
 - Сервис `postgres:16`, порт `55432:5432`, база `lmu_stage3_test`; это адрес, который ожидают integration-тесты (`LMU_TEST_DATABASE_URL`, `LMU_TEST_DB_CONFIRMED=1`).
 - Все учётные данные фиктивные и зафиксированы в `EXPECTED_ENV`: `BOT_TOKEN=123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`, `WEBHOOK_SECRET=test_secret_value`, `WEBHOOK_URL=https://example.invalid/webhook`, `REFRESH_SECRET=fake_refresh_secret`, `ADMIN_CHAT_ID=1`, `DATABASE_URL=postgresql://fake:fake@localhost:1/fake`.
 - Шаг `preflight` требует **точного** совпадения всех этих значений; тестовый DSN обязан быть `postgresql://postgres:lmu_ci_test_password@127.0.0.1:55432/lmu_stage3_test` (хост только `127.0.0.1`, порт только `55432`), а `DATABASE_URL` — мёртвый `localhost:1`. Любые `supabase`/`render`/`telegram` в DSN или URL отклоняются.
