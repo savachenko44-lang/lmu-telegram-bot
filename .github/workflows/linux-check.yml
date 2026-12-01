@@ -32,7 +32,7 @@ jobs:
       # Loopback service container on the port expected by the integration tests.
       LMU_TEST_DATABASE_URL: "postgresql://postgres:lmu_ci_test_password@127.0.0.1:55432/lmu_stage3_test"
       LMU_TEST_DB_CONFIRMED: "1"
-      LMU_CI_ARTIFACTS: ${{ runner.temp }}/lmu-ci-artifacts
+      LMU_CI_ARTIFACTS: ${{ github.workspace }}/ci-artifacts
       PYTHONDONTWRITEBYTECODE: "1"
     services:
       postgres:
@@ -96,5 +96,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-check-artifacts
-          path: ${{ runner.temp }}/lmu-ci-artifacts
+          path: ${{ github.workspace }}/ci-artifacts
           if-no-files-found: warn
