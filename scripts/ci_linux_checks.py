@@ -40,6 +40,10 @@ from urllib.parse import urlparse
 import asyncpg
 
 ROOT = Path(__file__).resolve().parents[1]
+# unittest discovery imports test modules that do ``import bot``. When this
+# script is launched from scripts/, the repository root is not on sys.path.
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 TESTS = ROOT / "tests"
 MIGRATIONS = ROOT / "migrations"
 
