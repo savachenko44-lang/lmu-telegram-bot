@@ -1807,14 +1807,31 @@ def parse_rc_html(html, now=None):
         block = heading.parent
         if block is None:
             continue
-        if block.find("div", class_="marquee-content", recursive=False) is None:
+        # The badge container may be nested deeper inside the race block
+        # (race-info > wrapper > marquee > marquee-content).
+        if block.find("div", class_="marquee-content") is None:
             continue
         if not block.find_all("div", class_="race-header", recursive=False):
             continue
         independent.append((heading.get_text(strip=True), block))
     parsed_ids = {id(card) for card in cards}
-    independent_ids = {id(block) for _, block in independent}
-    diagnostics["structure_mismatch"] = len(parsed_ids ^ independent_ids)
+    # Match each independent race block to its parsed card individually:
+    # orphan blocks must not collapse to one id(None), and two blocks inside
+    # one card must not collapse to a single matched card.
+    anchored_cards = set()
+    extra_blocks = 0
+    unanchored_blocks = 0
+    for _, block in independent:
+        owner = next((a for a in (block, *block.parents) if id(a) in parsed_ids), None)
+        if owner is None:
+            unanchored_blocks += 1
+        elif id(owner) in anchored_cards:
+            extra_blocks += 1
+        else:
+            anchored_cards.add(id(owner))
+    diagnostics["structure_mismatch"] = (
+        unanchored_blocks + extra_blocks + len(parsed_ids - anchored_cards)
+    )
 
     events = []
     for card in cards:
