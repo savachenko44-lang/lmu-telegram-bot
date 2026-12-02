@@ -4849,7 +4849,6 @@ async def _await_within(awaitable, timeout, label):
     return task.result()
 
 
-
 class _StartupStopped(Exception):
     """A startup stage was interrupted by a stop signal, not a startup failure."""
 
